@@ -131,10 +131,8 @@ func (s *DomainService) GetDomainPage(ctx context.Context, id, teamID string) (d
 		return dto.DomainShowPageData{}, err
 	}
 
-	records, err := s.GetDomainRecords(ctx, id, teamID)
-	if err != nil {
-		return dto.DomainShowPageData{}, err
-	}
+	// GetDomain already loads the authorized domain's ordered records.
+	records := pkgdto.TransformSlice(domain.Records, dto.ToDNSRecordResponse)
 
 	recordTypeOptions := pkgdto.MapSliceValue(GetRecordTypes(), func(rt string) dto.RecordTypeOption {
 		return dto.RecordTypeOption{Value: rt, Label: rt}
@@ -221,11 +219,7 @@ func (s *DomainService) GetDomainRecords(ctx context.Context, domainID, teamID s
 		return nil, notFoundAs(err, "Domain not found")
 	}
 
-	records, err := s.Repos().DNSRecord().FindByDomain(ctx, domain.ID)
-	if err != nil {
-		return nil, err
-	}
-	return pkgdto.TransformSlice(records, dto.ToDNSRecordResponse), nil
+	return pkgdto.TransformSlice(domain.Records, dto.ToDNSRecordResponse), nil
 }
 
 // GetDomainNameservers retrieves nameservers for a domain from its provider.
