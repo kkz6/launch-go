@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofiber/fiber/v2"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
@@ -133,6 +134,99 @@ func TestBaseListsKeepScopeOrderingAndPreloads(t *testing.T) {
 			require.Equal(t, tt.want, ids)
 			require.Len(t, rows[len(rows)-1].Children, 1)
 			require.Equal(t, "loaded", rows[len(rows)-1].Children[0].Name)
+		})
+	}
+}
+
+func TestBaseNameLookupsKeepServerScopeAndSoftDeletes(t *testing.T) {
+	repo := repository.NewBase[queryRecord](queryDatabase(t), "Children")
+	for _, tt := range []struct {
+		name, server, wantID string
+	}{
+		{"first", "server-a", "a"},
+		{"first", "server-b", ""},
+		{"missing", "server-a", ""},
+		{"deleted", "server-a", ""},
+	} {
+		t.Run(tt.name+"/"+tt.server, func(t *testing.T) {
+			exists, err := repo.ExistsByNameAndServer(t.Context(), tt.name, tt.server)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantID != "", exists)
+			row, err := repo.FindByNameAndServer(t.Context(), tt.name, tt.server)
+			if tt.wantID == "" {
+				require.True(t, repository.IsNotFound(err))
+				require.Nil(t, row)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.wantID, row.ID)
+			require.Len(t, row.Children, 1)
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	exists, err := repo.ExistsByNameAndServer(ctx, "first", "server-a")
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, exists)
+	row, err := repo.FindByNameAndServer(ctx, "first", "server-a")
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, row)
+}
+
+func TestBaseCountsKeepServerScopeAndSoftDeletes(t *testing.T) {
+	repo := repository.NewBase[queryRecord](queryDatabase(t))
+	count, err := repo.Count(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 4, count)
+	for server, want := range map[string]int64{"server-a": 3, "server-b": 1, "missing": 0} {
+		count, err := repo.CountByServer(t.Context(), server)
+		require.NoError(t, err)
+		require.Equal(t, want, count, "server=%s", server)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = repo.Count(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = repo.CountByServer(ctx, "server-a")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestBaseRequiredLookupsKeepOwnershipAndErrorContracts(t *testing.T) {
+	db := queryDatabase(t)
+	repo := repository.NewBase[queryRecord](db, "Children")
+	for _, tt := range []struct {
+		name   string
+		find   func(context.Context, string) (*queryRecord, error)
+		denied string
+	}{
+		{"id", repo.FindByIDOrFail, "missing"},
+		{"server", func(ctx context.Context, id string) (*queryRecord, error) {
+			return repo.FindByIDAndServerOrFail(ctx, id, "server-a")
+		}, "c"},
+		{"team", func(ctx context.Context, id string) (*queryRecord, error) {
+			return repo.FindByIDAndTeamOrFail(ctx, id, "one", "Children")
+		}, "other"},
+		{"custom query", func(ctx context.Context, id string) (*queryRecord, error) {
+			return repo.FirstOrFail(ctx, db.Where("id = ? AND team_id = ?", id, "one").Preload("Children"))
+		}, "other"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			row, err := tt.find(t.Context(), "a")
+			require.NoError(t, err)
+			require.Equal(t, "a", row.ID)
+			require.Len(t, row.Children, 1)
+			for _, id := range []string{tt.denied, "deleted", "missing"} {
+				row, err := tt.find(t.Context(), id)
+				require.Nil(t, row)
+				require.True(t, repository.IsNotFound(err), "id=%s error=%v", id, err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			row, err = tt.find(ctx, "a")
+			require.Nil(t, row)
+			var publicError *fiber.Error
+			require.ErrorAs(t, err, &publicError)
+			require.Equal(t, fiber.StatusInternalServerError, publicError.Code)
 		})
 	}
 }
