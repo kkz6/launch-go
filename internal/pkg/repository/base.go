@@ -269,14 +269,14 @@ func PaginateWithCount[T any](countQuery, dataQuery *gorm.DB, page, perPage int)
 		totalPages++
 	}
 
-	// If no results, return empty result
-	if total == 0 {
+	// Return out-of-range pages before calculating an offset, which may overflow.
+	if page > totalPages {
 		return &PaginatedResult[T]{
 			Data:       []T{},
-			Total:      0,
+			Total:      total,
 			Page:       page,
 			PerPage:    perPage,
-			TotalPages: 0,
+			TotalPages: totalPages,
 		}, nil
 	}
 

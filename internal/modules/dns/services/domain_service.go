@@ -214,7 +214,7 @@ func (s *DomainService) DeleteDomain(ctx context.Context, id, teamID, userID str
 
 // GetDomainRecords retrieves all DNS records for a domain.
 func (s *DomainService) GetDomainRecords(ctx context.Context, domainID, teamID string) ([]dto.DNSRecordResponse, error) {
-	domain, err := s.Repos().Domain().FindByIDAndTeam(ctx, domainID, teamID)
+	domain, err := s.Repos().Domain().FindByIDAndTeamWithRecords(ctx, domainID, teamID)
 	if err != nil {
 		return nil, notFoundAs(err, "Domain not found")
 	}

@@ -3,6 +3,7 @@ package repository_test
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -263,14 +264,18 @@ func TestPaginationKeepsCallerQueriesAndCountsAllScopedRows(t *testing.T) {
 func TestPaginationDefaultsEmptyResultsAndPageLimits(t *testing.T) {
 	db := queryDatabase(t)
 	for _, tt := range []struct {
-		name, team                              string
-		page, size, wantPage, wantSize, wantLen int
-		total                                   int64
+		name, team                                         string
+		page, size, wantPage, wantSize, wantLen, wantPages int
+		total                                              int64
 	}{
-		{"defaults", "one", 0, 0, 1, 10, 3, 3},
-		{"cap", "one", 1, 1000, 1, 100, 3, 3},
-		{"past end", "one", 5, 2, 5, 2, 0, 3},
-		{"empty", "absent", 1, 10, 1, 10, 0, 0},
+		{"defaults", "one", 0, 0, 1, 10, 3, 1, 3},
+		{"negative defaults", "one", math.MinInt, math.MinInt, 1, 10, 3, 1, 3},
+		{"cap", "one", 1, 1000, 1, 100, 3, 1, 3},
+		{"first", "one", 1, 2, 1, 2, 2, 2, 3},
+		{"last", "one", 2, 2, 2, 2, 1, 2, 3},
+		{"past end", "one", 3, 2, 3, 2, 0, 2, 3},
+		{"maximum page", "one", math.MaxInt, 2, math.MaxInt, 2, 0, 2, 3},
+		{"empty", "absent", 1, 10, 1, 10, 0, 0, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := repository.Paginate[queryRecord](db.Model(&queryRecord{}).Where("team_id = ?", tt.team).Order("id"), tt.page, tt.size)
@@ -278,10 +283,30 @@ func TestPaginationDefaultsEmptyResultsAndPageLimits(t *testing.T) {
 			require.Equal(t, tt.wantPage, result.Page)
 			require.Equal(t, tt.wantSize, result.PerPage)
 			require.Equal(t, tt.total, result.Total)
+			require.Equal(t, tt.wantPages, result.TotalPages)
 			require.Len(t, result.Data, tt.wantLen)
 			require.NotNil(t, result.Data)
 		})
 	}
+}
+
+func TestQueryPaginationOverflowDoesNotChangeLaterReads(t *testing.T) {
+	query := repository.NewQuery[queryRecord](t.Context(), queryDatabase(t)).
+		Where("team_id = ?", "one").OrderByAsc("id").Limit(1).Offset(1)
+	rows, total, err := query.Paginate(math.MaxInt, 2)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, total)
+	require.NotNil(t, rows)
+	require.Empty(t, rows)
+	rows, err = query.All()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "b", rows[0].ID)
+	rows, total, err = query.Paginate(2, 2)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, total)
+	require.Len(t, rows, 1)
+	require.Equal(t, "c", rows[0].ID)
 }
 
 func TestQueriesKeepTransactionsAndZeroValueUpdates(t *testing.T) {

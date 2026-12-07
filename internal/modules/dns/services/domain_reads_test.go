@@ -83,9 +83,50 @@ func TestDomainPageUsesAuthorizedPreloadedRecords(t *testing.T) {
 	records, err := services.Domain().GetDomainRecords(t.Context(), "domain", "one")
 	require.NoError(t, err)
 	require.Equal(t, page.Records, records)
-	require.Equal(t, 3, *queries)
+	require.Equal(t, 2, *queries, "record reads should only load the authorized domain and its records")
 	_, err = services.Domain().GetDomainPage(t.Context(), "domain", "two")
 	require.True(t, repository.IsNotFound(err))
-	_, err = services.Domain().GetDomainRecords(t.Context(), "domain", "two")
-	require.True(t, repository.IsNotFound(err))
+}
+
+func TestDomainRecordsRejectMissingOrForeignTeamDomains(t *testing.T) {
+	for _, test := range []struct {
+		name, domainID, teamID string
+	}{
+		{"missing", "missing", "one"},
+		{"foreign team", "domain", "two"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			services, _, queries := domainReadFixture(t)
+			records, err := services.Domain().GetDomainRecords(t.Context(), test.domainID, test.teamID)
+			require.True(t, repository.IsNotFound(err))
+			require.Nil(t, records)
+			require.Equal(t, 1, *queries, "unauthorized domains should not load any relations")
+		})
+	}
+}
+
+func TestDomainRecordsReturnsEmptyListForDomainWithoutRecords(t *testing.T) {
+	services, _, queries := domainReadFixture(t)
+	records, err := services.Domain().GetDomainRecords(t.Context(), "second", "one")
+	require.NoError(t, err)
+	require.NotNil(t, records, "an empty record list must encode as [] rather than null")
+	require.Empty(t, records)
+	require.Equal(t, 2, *queries)
+}
+
+func TestDomainRecordsDoNotDecodeProviderCredentials(t *testing.T) {
+	services, db, queries := domainReadFixture(t)
+	require.NoError(t, db.Table("domain_providers").Where("id = ?", "provider").
+		Update("credentials", "invalid-ciphertext").Error)
+	_, err := repositories.NewDomainProviderRepository(db).FindByID(t.Context(), "provider")
+	require.Error(t, err, "the fixture must fail when provider credentials are decoded")
+	*queries = 0
+
+	records, err := services.Domain().GetDomainRecords(t.Context(), "domain", "one")
+	require.NoError(t, err)
+	require.Len(t, records, 3)
+	require.Equal(t, "@", records[0].Name)
+	require.Equal(t, "www", records[1].Name)
+	require.Equal(t, "NS", records[2].Type)
+	require.Equal(t, 2, *queries, "provider credentials must not be loaded to read stored records")
 }
