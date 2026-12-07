@@ -27,7 +27,6 @@ func (r *DNSRecordRepository) FindByIDAndDomain(ctx context.Context, id, domainI
 	return repository.FindOne[models.DNSRecord](ctx,
 		r.DB.Where("id = ? AND domain_id = ?", id, domainID),
 	)
-
 }
 
 // FindByDomain finds all DNS records for a domain ordered by type, name.

@@ -245,3 +245,131 @@ func TestCanceledHTTPRequestClosesBodyWithoutSending(t *testing.T) {
 	require.ErrorIs(t, client.DoRequest(req, nil), context.Canceled)
 	require.True(t, body.closed)
 }
+
+func TestClientRetryReportsFailureBeforeRetrying(t *testing.T) {
+	transportErr := errors.New("connection reset")
+	for _, failure := range []error{nil, transportErr} {
+		name := "HTTP response"
+		if failure != nil {
+			name = "transport error"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				body := &trackedBody{Reader: strings.NewReader("try later")}
+				opts := RetryOptions{MaxAttempts: 3, InitialDelay: time.Second}
+				callbacks := 0
+				opts.OnRetry = func(attempt int, err error, delay time.Duration) {
+					callbacks++
+					require.Equal(t, 1, attempt)
+					require.Equal(t, time.Second, delay)
+					if failure != nil {
+						require.ErrorIs(t, err, failure)
+						return
+					}
+					require.True(t, body.closed, "release failed response before waiting")
+					var httpErr *HTTPError
+					require.ErrorAs(t, err, &httpErr)
+					require.Equal(t, http.StatusServiceUnavailable, httpErr.StatusCode)
+					require.Equal(t, http.StatusText(http.StatusServiceUnavailable), httpErr.Status)
+				}
+				attempts := 0
+				client := NewClient("https://provider.test", WithRetry(opts), WithHTTPClient(&http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						attempts++
+						if attempts > 1 {
+							return responseFor(req, http.StatusNoContent, http.NoBody), nil
+						}
+						if failure != nil {
+							return nil, failure
+						}
+						return responseFor(req, http.StatusServiceUnavailable, body), nil
+					}),
+				}))
+				start := time.Now()
+				require.NoError(t, client.Get(t.Context(), "/", nil))
+				require.Equal(t, 2, attempts)
+				require.Equal(t, 1, callbacks)
+				require.Equal(t, time.Second, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestClientRetryCancellationDuringBackoff(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		name, expectedErr := "canceled", context.Canceled
+		if deadline {
+			name, expectedErr = "deadline exceeded", context.DeadlineExceeded
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if deadline {
+					ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+				} else {
+					ctx, cancel = context.WithCancel(t.Context())
+					time.AfterFunc(time.Second, cancel)
+				}
+				defer cancel()
+				requestBody := &trackedBody{Reader: strings.NewReader("payload")}
+				responseBody := &trackedBody{Reader: strings.NewReader("try later")}
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://provider.test", requestBody)
+				require.NoError(t, err)
+				req.GetBody = func() (io.ReadCloser, error) {
+					t.Fatal("canceled request body must not be recreated")
+					return nil, errors.New("unexpected retry")
+				}
+				attempts := 0
+				client := NewClient("https://provider.test", WithRetry(RetryOptions{
+					MaxAttempts: 3, InitialDelay: time.Minute, MaxDelay: time.Minute,
+				}), WithHTTPClient(&http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						attempts++
+						require.NoError(t, req.Body.Close())
+						return responseFor(req, http.StatusServiceUnavailable, responseBody), nil
+					}),
+				}))
+				start := time.Now()
+				require.ErrorIs(t, client.DoRequest(req, nil), expectedErr)
+				require.Equal(t, 1, attempts)
+				require.True(t, requestBody.closed)
+				require.True(t, responseBody.closed)
+				require.Equal(t, time.Second, time.Since(start))
+			})
+		})
+	}
+}
+
+func TestRetryPreservesWrappedErrorsAndAttemptLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		status    int
+		succeedOn int
+		wantCalls int
+	}{
+		{name: "eventual success", status: http.StatusServiceUnavailable, succeedOn: 2, wantCalls: 2},
+		{name: "terminal error", status: http.StatusUnauthorized, wantCalls: 1},
+		{name: "exhausted", status: http.StatusServiceUnavailable, wantCalls: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				failure := fmt.Errorf("provider request: %w", &HTTPError{StatusCode: tt.status, Body: "provider details"})
+				calls := 0
+				err := Retry(t.Context(), RetryOptions{MaxAttempts: 3, InitialDelay: time.Second}, func() error {
+					calls++
+					if calls == tt.succeedOn {
+						return nil
+					}
+					return failure
+				})
+				if tt.succeedOn > 0 {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, failure)
+				}
+				require.Equal(t, tt.wantCalls, calls)
+			})
+		})
+	}
+}

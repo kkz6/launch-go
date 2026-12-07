@@ -38,7 +38,7 @@ func queryDatabase(t *testing.T) *gorm.DB {
 		{ID: "b", TeamID: "one", ServerID: "server-a", UserID: "user-a", Name: "second", Enabled: true, CreatedAt: time.Unix(2, 0)},
 		{ID: "c", TeamID: "one", ServerID: "server-b", UserID: "user-b", Name: "third", Enabled: true, CreatedAt: time.Unix(3, 0)},
 		{ID: "other", TeamID: "two", ServerID: "server-a", UserID: "user-a", Name: "private", CreatedAt: time.Unix(4, 0)},
-		{ID: "deleted", TeamID: "one", Name: "deleted"},
+		{ID: "deleted", TeamID: "one", ServerID: "server-a", UserID: "user-a", Name: "deleted"},
 	} {
 		require.NoError(t, db.Create(&row).Error)
 	}
@@ -84,6 +84,12 @@ func TestQueryTerminalOperationsDoNotChangeLaterReads(t *testing.T) {
 	count, err := query.Count()
 	require.NoError(t, err)
 	require.EqualValues(t, 3, count)
+	exists, err := query.Exists()
+	require.NoError(t, err)
+	require.True(t, exists)
+	var names []string
+	require.NoError(t, query.Pluck("name", &names))
+	require.Equal(t, []string{"first", "second", "third"}, names)
 	rows, err := query.All()
 	require.NoError(t, err)
 	require.Len(t, rows, 3)
@@ -102,6 +108,33 @@ func TestQueryTerminalOperationsDoNotChangeLaterReads(t *testing.T) {
 	rows, err = query.All()
 	require.NoError(t, err)
 	require.Len(t, rows, 3)
+}
+
+func TestBaseListsKeepScopeOrderingAndPreloads(t *testing.T) {
+	db := queryDatabase(t)
+	repo := repository.NewBase[queryRecord](db, "Children")
+	for _, tt := range []struct {
+		name string
+		find func(context.Context, string) ([]queryRecord, error)
+		id   string
+		want []string
+	}{
+		{"server", repo.FindByServer, "server-a", []string{"other", "b", "a"}},
+		{"team", repo.FindByTeam, "one", []string{"c", "b", "a"}},
+		{"user", repo.FindByUser, "user-a", []string{"other", "b", "a"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rows, err := tt.find(t.Context(), tt.id)
+			require.NoError(t, err)
+			ids := make([]string, len(rows))
+			for i, row := range rows {
+				ids[i] = row.ID
+			}
+			require.Equal(t, tt.want, ids)
+			require.Len(t, rows[len(rows)-1].Children, 1)
+			require.Equal(t, "loaded", rows[len(rows)-1].Children[0].Name)
+		})
+	}
 }
 
 func TestPaginationKeepsCallerQueriesAndCountsAllScopedRows(t *testing.T) {
@@ -196,11 +229,41 @@ func TestLookupErrorsKeepTheirExistingContracts(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = repository.NewQuery[queryRecord](ctx, db).First()
 	require.ErrorIs(t, err, context.Canceled)
+	rows, total, err := repository.NewQuery[queryRecord](ctx, db).Paginate(1, 10)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, rows)
+	require.Zero(t, total)
 	optional, err := repository.FindOneOrNil[queryRecord](t.Context(), db, repository.WithID("absent"))
 	require.NoError(t, err)
 	require.Nil(t, optional)
 	_, err = repository.NewQuery[queryRecord](t.Context(), db).FindByID("absent").FirstOrFail()
 	require.True(t, repository.IsNotFound(err))
+}
+
+func TestPaginationPropagatesCountAndDataErrors(t *testing.T) {
+	db := queryDatabase(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	valid := db.Model(&queryRecord{}).Where("team_id = ?", "one")
+	canceled := valid.WithContext(ctx)
+	for _, tt := range []struct {
+		name        string
+		count, data *gorm.DB
+	}{
+		{"count", canceled, valid},
+		{"data", valid, canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := repository.PaginateWithCount[queryRecord](tt.count, tt.data, 1, 2)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, result)
+		})
+	}
+	result, err := repository.Paginate[queryRecord](valid.Order("id"), 1, 2)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, result.Total)
+	require.Len(t, result.Data, 2)
+	require.Equal(t, "a", result.Data[0].ID)
 }
 
 func TestQueryWritesKeepScopeAndRejectUnscopedMutations(t *testing.T) {
