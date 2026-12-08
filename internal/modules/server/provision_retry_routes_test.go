@@ -25,15 +25,16 @@ import (
 	"github.com/kkz6/launch-go/internal/modules/server/jobs"
 	"github.com/kkz6/launch-go/internal/modules/server/models"
 	"github.com/kkz6/launch-go/internal/modules/server/policies"
+	servertemplates "github.com/kkz6/launch-go/internal/modules/server/tasks/templates"
 	"github.com/kkz6/launch-go/internal/modules/server/types"
 	"github.com/kkz6/launch-go/internal/pkg/access"
 	"github.com/kkz6/launch-go/internal/pkg/app"
 	"github.com/kkz6/launch-go/internal/pkg/dbtype"
 	fiberutil "github.com/kkz6/launch-go/internal/pkg/fiber"
-
 	"github.com/kkz6/launch-go/internal/pkg/queue"
 	"github.com/kkz6/launch-go/internal/pkg/signedurl"
 	"github.com/kkz6/launch-go/internal/pkg/taskrunner"
+	"github.com/kkz6/launch-go/internal/pkg/taskrunner/templates"
 )
 
 type cloudFlowTransport func(*http.Request) (*http.Response, error)
@@ -54,9 +55,6 @@ func TestRetryProvisionResumesAfterVMCreatesAndWaitEnqueueFails(t *testing.T) {
 	team := "customer-team"
 	account := models.ServerProvider{TeamID: &team, Provider: types.ProviderDigitalOcean, Connected: true, Credentials: dbtype.EncryptedString(`{"token":"test"}`)}
 	require.NoError(t, db.Create(&account).Error)
-	server := models.Server{Provider: account.Provider, ServerProviderID: &account.ID, Status: types.ServerStatusNew, CloudCreateState: models.CloudCreateReady}
-	server.TeamID = team
-	require.NoError(t, db.Create(&server).Error)
 
 	redis := miniredis.RunT(t)
 	client := queue.NewClient(config.RedisConfig{Address: redis.Addr()})
@@ -75,10 +73,12 @@ func TestRetryProvisionResumesAfterVMCreatesAndWaitEnqueueFails(t *testing.T) {
 		fiberutil.SetTeamContext(c, c.Get("X-Test-Team"), c.Get("X-Test-Role"))
 		return c.Next()
 	}, nil)
-	retry := func(teamID, role string, want int) {
+	post := func(path, teamID, role, body string, want int) {
 		t.Helper()
 		var request fasthttp.Request
-		request.SetRequestURI("/servers/" + server.ID + "/retry-provision")
+		request.SetRequestURI(path)
+		request.Header.SetContentType("application/json")
+		request.SetBodyString(body)
 		request.Header.SetMethod(http.MethodPost)
 		request.Header.Set("X-Test-Team", teamID)
 		request.Header.Set("X-Test-Role", role)
@@ -114,10 +114,26 @@ func TestRetryProvisionResumesAfterVMCreatesAndWaitEnqueueFails(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})
-	initial, err := jobs.NewCreateOnProviderTask(server.ID, server.TeamID, account.ID, nil, nil)
+	post("/servers", team, "owner", fmt.Sprintf(`{"name":"Retry VM","provider":"digitalocean","type":"php","region":"nyc3","size":"s-1vcpu-1gb","credential_id":%q,"install_agent":false}`, account.ID), http.StatusCreated)
+	var server models.Server
+	require.NoError(t, db.First(&server, "team_id = ?", team).Error)
+	require.Equal(t, models.CloudCreateReady, server.CloudCreateState)
+	require.Equal(t, types.ServerStatusNew, server.Status)
+	require.Equal(t, &account.ID, server.ServerProviderID)
+	require.Zero(t, creates+keys+reads)
+	initial, err := inspector.ListPendingTasks(queue.QueueDefault)
 	require.NoError(t, err)
-	original, err := client.EnqueueDefault(initial)
-	require.NoError(t, err)
+	require.Len(t, initial, 1)
+	original := initial[0]
+	var initialPayload jobs.CreateOnProviderPayload
+	require.NoError(t, json.Unmarshal(original.Payload, &initialPayload))
+	require.Equal(t, server.ID, initialPayload.ServerID)
+	require.Equal(t, account.ID, initialPayload.ServerProviderID)
+	require.Zero(t, initialPayload.Attempt)
+	retry := func(teamID, role string, want int) {
+		t.Helper()
+		post("/servers/"+server.ID+"/retry-provision", teamID, role, "", want)
+	}
 	redis.SetError("ERR injected wait enqueue failure")
 	err = process(original)
 	require.ErrorContains(t, err, "injected wait enqueue failure")
@@ -182,6 +198,9 @@ func TestRetryProvisionResumesAfterVMCreatesAndWaitEnqueueFails(t *testing.T) {
 	var provision jobs.ProvisionServerPayload
 	require.NoError(t, json.Unmarshal(pending[0].Payload, &provision))
 	require.Equal(t, resume.Attempt, provision.Attempt)
+	if !templates.Has("server", "provision/configure_firewall.sh") {
+		require.NoError(t, templates.Register("server", servertemplates.FS, nil))
+	}
 	previousSigner := signedurl.GetDefaultSigner()
 	signedurl.SetDefaultSigner(signedurl.NewSigner("test-key"))
 	t.Cleanup(func() { signedurl.SetDefaultSigner(previousSigner) })
@@ -198,5 +217,4 @@ func TestRetryProvisionResumesAfterVMCreatesAndWaitEnqueueFails(t *testing.T) {
 		require.Equal(t, "192.0.2.35", connection.Host)
 		require.True(t, connection.PrivateKey == failed.PrivateKey.String(), "SSH must use the original VM key")
 	}
-
 }

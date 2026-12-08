@@ -67,3 +67,19 @@ func TestRecoveredProvisionTaskWithUnreadableAttemptCannotUpdateProgress(t *test
 		require.Nil(t, recoverer.markerHandlerForTask(task))
 	}
 }
+
+func TestRecoveredProvisionTaskBelongsToOriginalServerAndTeam(t *testing.T) {
+	original := ProvisionFreshServer(testConfig())
+	instance, err := taskrunner.MarshalInstance(original)
+	require.NoError(t, err)
+	server := models.Server{}
+	server.ID, server.TeamID = original.callback.ServerID, original.callback.TeamID
+	task := recoveryTask(&server)
+	task.Type, task.Instance = original.TypeName(), dbtype.EncryptedString(instance)
+	recoverer := newRecoverer(t, recoveryDB(t), &recoveryBroadcaster{})
+	require.NotNil(t, recoverer.markerHandlerForTask(task))
+	task.ServerID = "another-server"
+	require.Nil(t, recoverer.markerHandlerForTask(task))
+	task.ServerID, server.TeamID = server.ID, "another-team"
+	require.Nil(t, recoverer.markerHandlerForTask(task))
+}
