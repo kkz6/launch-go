@@ -14,6 +14,7 @@ import (
 	"github.com/kkz6/launch-go/internal/modules/certificate"
 	certjobs "github.com/kkz6/launch-go/internal/modules/certificate/jobs"
 	dockerjobs "github.com/kkz6/launch-go/internal/modules/docker/jobs"
+	servertasks "github.com/kkz6/launch-go/internal/modules/server/tasks"
 	"github.com/kkz6/launch-go/internal/pkg/app"
 	"github.com/kkz6/launch-go/internal/pkg/taskrunner"
 	"github.com/kkz6/launch-go/internal/schedule"
@@ -81,4 +82,13 @@ func TestWorkerKernelSharesCertificateRepositoriesWithDockerJobs(t *testing.T) {
 	fanout := certjobs.NewFanoutCertificateJob(certjobs.FanoutCertificatePayload{}).(*certjobs.FanoutCertificateJob)
 	require.NotNil(t, fanout.Deps)
 	assert.Same(t, application.Deps.CertRepos, fanout.Deps.Repos)
+}
+
+func TestWorkerRegistersProvisioningCallbacksBeforeRecovery(t *testing.T) {
+	bootTestWorker(t)
+	for _, taskType := range []string{servertasks.ProvisionFreshServerTaskType, servertasks.ProvisionDockerServerTaskType} {
+		callback, err := taskrunner.Reconstruct(taskType, []byte(`{"server_id":"server","team_id":"team","provision_attempt":2}`))
+		require.NoError(t, err)
+		require.NotNil(t, callback)
+	}
 }
