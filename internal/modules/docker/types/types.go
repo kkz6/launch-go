@@ -107,6 +107,55 @@ func databaseMajorVersion(version string) int {
 	return n
 }
 
+// RestoreVersionCompatible reports whether a snapshot taken from a
+// database running sourceVersion can be restored into a database running
+// targetVersion of the same engine. Engines read their own older dump and
+// snapshot formats but not newer ones: a Redis 8.2 RDB file makes Redis 6
+// refuse to start, and a PostgreSQL 18 dump uses syntax PostgreSQL 16
+// rejects. So the target must run the same or a newer version. Versions
+// compare numerically component by component, with missing components
+// treated as 0 ("8" < "8.2"). A version that does not parse is only
+// compatible with exactly the same string.
+func RestoreVersionCompatible(sourceVersion, targetVersion string) bool {
+	source, sourceOK := parseVersionParts(sourceVersion)
+	target, targetOK := parseVersionParts(targetVersion)
+	if !sourceOK || !targetOK {
+		return strings.TrimSpace(sourceVersion) == strings.TrimSpace(targetVersion)
+	}
+	for i := 0; i < len(source) || i < len(target); i++ {
+		var s, t int
+		if i < len(source) {
+			s = source[i]
+		}
+		if i < len(target) {
+			t = target[i]
+		}
+		if t != s {
+			return t > s
+		}
+	}
+	return true
+}
+
+// parseVersionParts splits a dotted numeric version ("8.2" → [8 2]).
+// It returns false when any component is not a non-negative integer.
+func parseVersionParts(version string) ([]int, bool) {
+	version = strings.TrimSpace(version)
+	if version == "" {
+		return nil, false
+	}
+	fields := strings.Split(version, ".")
+	parts := make([]int, len(fields))
+	for i, f := range fields {
+		n, err := strconv.Atoi(f)
+		if err != nil || n < 0 {
+			return nil, false
+		}
+		parts[i] = n
+	}
+	return parts, true
+}
+
 // DeploymentStatus is the lifecycle status of a single deploy attempt.
 type DeploymentStatus string
 

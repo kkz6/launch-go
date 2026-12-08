@@ -403,6 +403,7 @@ docker cp "${TMP_UNZIP}" "${CONTAINER}:/data/dump.rdb"
 echo "starting ${CONTAINER}…"
 docker start "${CONTAINER}" >/dev/null
 `)
+		b.WriteString(redisReadinessCheck(cfg))
 	} else {
 		ingest := restoreIngestCommand(cfg)
 		b.WriteString("gunzip -c \"${TMP_FILE}\" | ")
@@ -414,6 +415,54 @@ docker start "${CONTAINER}" >/dev/null
 	return b.String()
 }
 
+// redisRestoreReadyTimeoutSeconds bounds how long the restore waits for
+// Redis to load the copied snapshot. Large datasets take a while to load,
+// so this is generous; the container-state check below fails fast when
+// Redis exits instead.
+const redisRestoreReadyTimeoutSeconds = 600
+
+// redisReadinessCheck returns the script stanza that runs after the
+// restored Redis container starts. `docker start` returns as soon as the
+// process launches, so a snapshot Redis cannot read (for example one from
+// a newer Redis) would otherwise be reported as a successful restore while
+// the container crash-loops. The stanza polls PING until Redis answers
+// PONG (it answers LOADING while it replays the file), fails fast when the
+// container is no longer running, and fails with the container's recent
+// logs on timeout.
+func redisReadinessCheck(cfg RestoreBackupConfig) string {
+	auth := ""
+	if cfg.Password != "" {
+		auth = "-e REDISCLI_AUTH=" + shellEscapeArg(cfg.Password) + " "
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "READY_TIMEOUT=%d\n", redisRestoreReadyTimeoutSeconds)
+	b.WriteString(`echo "waiting for ${CONTAINER} to load the snapshot…"
+READY=0
+for _ in $(seq 1 "${READY_TIMEOUT}"); do
+  STATE="$(docker inspect -f '{{.State.Status}}' "${CONTAINER}" 2>/dev/null || true)"
+  if [ "${STATE}" != "running" ]; then
+    echo "${CONTAINER} is ${STATE:-missing} after the restore; Redis could not load the snapshot" >&2
+    docker logs --tail 50 "${CONTAINER}" >&2 || true
+    exit 1
+  fi
+`)
+	fmt.Fprintf(&b, "  PING_REPLY=\"$(docker exec %s\"${CONTAINER}\" redis-cli PING 2>/dev/null || true)\"\n", auth)
+	b.WriteString(`  if [ "${PING_REPLY}" = "PONG" ]; then
+    READY=1
+    break
+  fi
+  sleep 1
+done
+if [ "${READY}" != "1" ]; then
+  echo "${CONTAINER} did not answer PING within ${READY_TIMEOUT}s after the restore" >&2
+  docker logs --tail 50 "${CONTAINER}" >&2 || true
+  exit 1
+fi
+echo "${CONTAINER} is ready"
+`)
+	return b.String()
+}
+
 // restoreIngestCommand returns the per-engine ingest command for the
 // pipe-restore path. Each one reads from stdin (so we can pipe gunzip
 // output straight in) and runs inside the running container via
@@ -422,8 +471,14 @@ docker start "${CONTAINER}" >/dev/null
 func restoreIngestCommand(cfg RestoreBackupConfig) string {
 	switch cfg.Engine {
 	case dockertypes.DatabaseEnginePostgres:
+		// ON_ERROR_STOP=1 makes psql exit non-zero on the first failed
+		// statement. Without it psql logs the error, keeps going and
+		// exits 0, so a dump the target cannot fully replay (for
+		// example a CREATE TABLE using newer syntax) left tables missing
+		// while the restore still reported success. pipefail carries the
+		// non-zero exit out of the pipeline.
 		return fmt.Sprintf(
-			`docker exec -i -e PGPASSWORD=%s %s psql -U %s -d %s`,
+			`docker exec -i -e PGPASSWORD=%s %s psql -v ON_ERROR_STOP=1 -U %s -d %s`,
 			shellEscapeArg(cfg.Password),
 			shellEscapeArg(cfg.ContainerName),
 			shellEscapeArg(cfg.Username),
