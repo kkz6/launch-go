@@ -62,7 +62,6 @@ func (p *DigitalOceanProvider) ValidateCredentials(ctx context.Context) error {
 	return p.Get(ctx, "/account", &result)
 }
 
-// EnsureDomain finds or creates a DigitalOcean zone, which uses its name as its ID.
 func (p *DigitalOceanProvider) EnsureDomain(ctx context.Context, domainName string) (string, error) {
 	p.SetDomain(domainName)
 

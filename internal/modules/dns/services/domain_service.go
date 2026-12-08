@@ -25,7 +25,6 @@ func NewDomainService(deps *ServiceDeps) *DomainService {
 	return &DomainService{BaseService: NewBaseService(deps)}
 }
 
-// CreateDomain connects a provider zone to the team's domain list.
 func (s *DomainService) CreateDomain(ctx context.Context, teamID, userID string, req *dto.CreateDomainRequest) (dto.DomainResponse, error) {
 	provider, err := s.Repos().Provider().FindByIDAndTeam(ctx, req.Provider, teamID)
 	if err != nil {
@@ -83,8 +82,6 @@ func (s *DomainService) CreateDomain(ctx context.Context, teamID, userID string,
 	})
 
 	if err != nil {
-		// An existing zone or one adopted by a concurrent sync can already serve traffic.
-		// A failed commit acknowledgement also leaves the local outcome unknown.
 		return dto.DomainResponse{}, apperror.ErrInternal.WithCode("dns.domain_save_unconfirmed").
 			WithMessage("Could not confirm the domain was saved in Launchctl. Your DNS zone remains at the provider. Refresh the Domains list. If the domain is missing, add it again with the same provider.").Wrap(err)
 	}

@@ -16,8 +16,6 @@ import (
 
 func TestCreateDomainPreservesNewZoneAdoptedByOverlappingSync(t *testing.T) {
 	services, db, req := dnsImportFixture(t, "digitalocean")
-	// Reject only the creating user's write. The concurrent sync uses the same
-	// database and provider and is free to persist its view of the new zone.
 	require.NoError(t, db.Exec(`CREATE TRIGGER fail_creator BEFORE INSERT ON domains
 		WHEN NEW.user_id = 'creator' BEGIN SELECT RAISE(ABORT, 'local write failed'); END`).Error)
 
@@ -33,8 +31,6 @@ func TestCreateDomainPreservesNewZoneAdoptedByOverlappingSync(t *testing.T) {
 		case "POST /v2/domains":
 			creates++
 			zoneExists = true
-			// Deterministic ordering: the provider has accepted the create, sync
-			// imports it, and only then may the creator start its local write.
 			require.NoError(t, services.Provider().SyncDomains(t.Context(), req.Provider, "team", "sync-user"))
 			return dnsHTTPResponse(r, http.StatusCreated, `{"domain":{"name":"example.org"}}`), nil
 		case "GET /v2/domains":
@@ -90,8 +86,6 @@ func TestCreateDomainPreservesZoneWhenCommitAcknowledgementIsLost(t *testing.T) 
 	require.Len(t, domain.Records, 3, "the committed domain and nameservers survived")
 }
 
-// Commit the SQLite transaction, then report a lost acknowledgement
-// to GORM. This exercises the uncertain outcome at the service boundary.
 type lostDNSCommitAckPool struct {
 	*sql.DB
 	err error

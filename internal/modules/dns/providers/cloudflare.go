@@ -66,7 +66,6 @@ func (p *CloudflareProvider) ValidateCredentials(ctx context.Context) error {
 	return p.Get(ctx, "/user/tokens/verify", &result)
 }
 
-// EnsureDomain finds or creates a Cloudflare zone and returns its ID.
 func (p *CloudflareProvider) EnsureDomain(ctx context.Context, domainName string) (string, error) {
 	p.SetDomain(domainName)
 

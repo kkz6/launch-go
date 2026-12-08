@@ -23,7 +23,6 @@ type Provider interface {
 	// ValidateCredentials validates the provider credentials
 	ValidateCredentials(ctx context.Context) error
 
-	// EnsureDomain returns the provider ID of an existing or newly created zone.
 	EnsureDomain(ctx context.Context, domainName string) (string, error)
 
 	// DeleteDomain deletes a domain from the provider

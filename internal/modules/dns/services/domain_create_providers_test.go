@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -140,4 +141,47 @@ func TestCreateDomainRetainsProviderZoneAfterLocalSaveFailure(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestCreateDomainRequiresProvidersFromTheCurrentTeam(t *testing.T) {
+	registry, _, req := dnsImportFixture(t, "digitalocean")
+	interceptDNSRequests(t, func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected provider request: %s %s", r.Method, r.URL)
+		return nil, nil
+	})
+	_, err := registry.Domain().CreateDomain(t.Context(), "other-team", "user", req)
+	var failure *fiber.Error
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, http.StatusNotFound, failure.Code)
+}
+
+func TestCreateDomainRejectsUnsupportedProvider(t *testing.T) {
+	registry, _, req := dnsImportFixture(t, "unknown")
+	_, err := registry.Domain().CreateDomain(t.Context(), "team", "user", req)
+	require.ErrorContains(t, err, "unsupported provider: unknown")
+}
+
+func TestCreateDomainStopsWhenProviderRejectsZoneCreation(t *testing.T) {
+	registry, db, req := dnsImportFixture(t, "digitalocean")
+	var requests []string
+	interceptDNSRequests(t, func(r *http.Request) (*http.Response, error) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		switch r.Method {
+		case http.MethodGet:
+			return dnsHTTPResponse(r, http.StatusNotFound, `{}`), nil
+		case http.MethodPost:
+			return dnsHTTPResponse(r, http.StatusForbidden, `{"message":"forbidden"}`), nil
+		default:
+			t.Fatalf("unexpected provider request: %s %s", r.Method, r.URL)
+			return nil, nil
+		}
+	})
+	_, err := registry.Domain().CreateDomain(t.Context(), "team", "user", req)
+	var failure *fiber.Error
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, http.StatusForbidden, failure.Code)
+	require.Equal(t, []string{"GET /v2/domains/example.org", "POST /v2/domains"}, requests)
+	var count int64
+	require.NoError(t, db.Model(&models.Domain{}).Count(&count).Error)
+	require.Zero(t, count)
 }
