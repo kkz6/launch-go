@@ -99,6 +99,7 @@
   "container_port is required for compose domains": "Composeドメインではcontainer_portが必須です",
   "container_port is required for compose domains (no fallback — the YAML owns the port)": "Composeドメインではcontainer_portが必須です（フォールバックはありません。ポートはYAMLで定義されます）",
   "Containers retrieved": "コンテナを取得しました",
+  "Could not confirm the domain was saved in Launchctl. Your DNS zone remains at the provider. Refresh the Domains list. If the domain is missing, add it again with the same provider.": "Launchctl にドメインが保存されたか確認できませんでした。DNS ゾーンはプロバイダーに残っています。ドメイン一覧を更新し、表示されない場合は同じプロバイダーで追加し直してください。",
   "Could not connect to the notification channel. Please verify your configuration.": "通知チャンネルに接続できませんでした。設定を確認してください。",
   "Create options retrieved": "作成オプションを取得しました",
   "Cron jobs retrieved": "Cronジョブを取得しました",
