@@ -99,6 +99,7 @@
   "container_port is required for compose domains": "container_port is required for compose domains",
   "container_port is required for compose domains (no fallback — the YAML owns the port)": "container_port is required for compose domains (no fallback — the YAML owns the port)",
   "Containers retrieved": "Containers retrieved",
+  "Could not confirm the domain was saved in Launchctl. Your DNS zone remains at the provider. Refresh the Domains list. If the domain is missing, add it again with the same provider.": "Could not confirm the domain was saved in Launchctl. Your DNS zone remains at the provider. Refresh the Domains list. If the domain is missing, add it again with the same provider.",
   "Could not connect to the notification channel. Please verify your configuration.": "Could not connect to the notification channel. Please verify your configuration.",
   "Create options retrieved": "Create options retrieved",
   "Cron jobs retrieved": "Cron jobs retrieved",
