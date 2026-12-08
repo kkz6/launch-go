@@ -34,7 +34,8 @@ type ProvisionServerJob struct {
 	Deps    *JobDeps
 	Payload ProvisionServerPayload
 
-	server *models.Server
+	server  *models.Server
+	claimed bool
 }
 
 func NewProvisionServerJob(p ProvisionServerPayload) pkgjobs.Handler {
@@ -42,10 +43,15 @@ func NewProvisionServerJob(p ProvisionServerPayload) pkgjobs.Handler {
 }
 
 func (j *ProvisionServerJob) Handle(ctx context.Context) error {
-	if err := j.claim(ctx); err != nil || j.server == nil {
+	j.claimed = false
+	if err := j.loadServer(ctx); err != nil || j.server == nil {
 		return err
 	}
 
+	return j.start(ctx)
+}
+
+func (j *ProvisionServerJob) start(ctx context.Context) error {
 	var sshKeyContents []string
 	if len(j.Payload.SSHKeyIDs) > 0 {
 		for _, keyID := range j.Payload.SSHKeyIDs {
@@ -130,8 +136,11 @@ func (j *ProvisionServerJob) Handle(ctx context.Context) error {
 		AsRoot().
 		TrackInDB().
 		WithMarkerHandler(markerHandler).
-		RunInBackground(ctx)
-
+		RunInBackgroundWithClaim(ctx, j.claim)
+	if errors.Is(err, errProvisionClaimLost) {
+		return nil
+	}
+	j.claimed = taskModel != nil
 	if err != nil {
 		return fmt.Errorf("failed to execute provision task: %w", err)
 	}
@@ -151,29 +160,37 @@ func (j *ProvisionServerJob) Handle(ctx context.Context) error {
 	return nil
 }
 
-func (j *ProvisionServerJob) claim(ctx context.Context) error {
+func (j *ProvisionServerJob) loadServer(ctx context.Context) error {
 	j.server = nil
-	return j.Deps.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var server models.Server
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Services").
-			Where("id = ? AND team_id = ?", j.Payload.ServerID, j.Payload.TeamID).First(&server).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if server.ProvisionAttempt != j.Payload.Attempt || server.Status != types.ServerStatusStarting || server.ArchivedAt != nil {
-			return nil
-		}
-		if err := tx.Model(&models.Server{}).Where("id = ?", server.ID).
-			Update("status", types.ServerStatusProvisioning).Error; err != nil {
-			return err
-		}
-		server.Status = types.ServerStatusProvisioning
-		j.server = &server
+	var server models.Server
+	err := j.Deps.DB.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Services").
+		Where("id = ? AND team_id = ?", j.Payload.ServerID, j.Payload.TeamID).First(&server).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
-	})
+	}
+	if err != nil {
+		return err
+	}
+	if server.ProvisionAttempt == j.Payload.Attempt && server.Status == types.ServerStatusStarting && server.ArchivedAt == nil {
+		j.server = &server
+	}
+	return nil
+}
+
+var errProvisionClaimLost = errors.New("provisioning attempt is no longer starting")
+
+func (j *ProvisionServerJob) claim(tx *gorm.DB) error {
+	update := tx.Model(&models.Server{}).
+		Where("id = ? AND team_id = ? AND provision_attempt = ? AND status = ? AND archived_at IS NULL",
+			j.Payload.ServerID, j.Payload.TeamID, j.Payload.Attempt, types.ServerStatusStarting).
+		Update("status", types.ServerStatusProvisioning)
+	if update.Error != nil {
+		return update.Error
+	}
+	if update.RowsAffected == 0 {
+		return errProvisionClaimLost
+	}
+	return nil
 }
 
 // Expand variables after the provider assigned the host's IP, without changing
@@ -195,7 +212,7 @@ func (j *ProvisionServerJob) Failed(ctx context.Context, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	status := types.ServerStatusStarting
-	if j.server != nil {
+	if j.claimed {
 		status = types.ServerStatusProvisioning
 	}
 	update := j.Deps.DB.WithContext(ctx).Model(&models.Server{}).

@@ -312,10 +312,12 @@ func (t *ProvisionDockerServerTask) OnExpired(ctx context.Context, cbCtx *taskru
 }
 
 func (t *ProvisionDockerServerTask) dispatchCleanupJob(cbCtx *taskrunner.CallbackContext) {
+	if t.callback.ProvisionAttempt != 0 {
+		return
+	}
 	if err := cbCtx.DispatchJob("server:cleanup_failed_provisioning", map[string]interface{}{
 		"server_id": t.callback.ServerID,
 		"team_id":   t.callback.TeamID,
-		"attempt":   t.callback.ProvisionAttempt,
 		"reason":    "Docker provisioning task failed or timed out",
 	}); err != nil && cbCtx.Logger != nil {
 		cbCtx.Logger.Error().Err(err).Msg("Failed to dispatch cleanup job")

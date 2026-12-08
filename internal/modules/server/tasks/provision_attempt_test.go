@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/hibiken/asynq"
+
 	"github.com/stretchr/testify/require"
 
 	"github.com/kkz6/launch-go/internal/modules/server/models"
@@ -82,4 +84,40 @@ func TestRecoveredProvisionTaskBelongsToOriginalServerAndTeam(t *testing.T) {
 	require.Nil(t, recoverer.markerHandlerForTask(task))
 	task.ServerID, server.TeamID = server.ID, "another-team"
 	require.Nil(t, recoverer.markerHandlerForTask(task))
+}
+
+type provisionCleanupQueue []string
+
+func (q *provisionCleanupQueue) Enqueue(task *asynq.Task, _ ...asynq.Option) (*asynq.TaskInfo, error) {
+	*q = append(*q, task.Type())
+	return &asynq.TaskInfo{}, nil
+}
+
+func TestProvisionCleanupIsOnlyQueuedForTheFirstAttempt(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		attempt  int64
+		wantJobs []string
+	}{
+		{"initial", 0, []string{"server:cleanup_failed_provisioning"}},
+		{"resumed", 1, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fresh, docker := testConfig(), dockerConfig()
+			fresh.ProvisionAttempt, docker.ProvisionAttempt = tt.attempt, tt.attempt
+			for name, task := range map[string]taskrunner.CallbackHandler{"fresh": ProvisionFreshServer(fresh), "docker": ProvisionDockerServer(docker)} {
+				t.Run(name, func(t *testing.T) {
+					db := provisionCallbackDB(t)
+					seedProvisioningServer(t, db)
+					require.NoError(t, db.Model(&models.Server{}).Where("id = ?", "server-123").Update("provision_attempt", tt.attempt).Error)
+					var queue provisionCleanupQueue
+					callback := provisionCallbackContext(t, db, &recoveryBroadcaster{})
+					callback.Queue = &queue
+					require.NoError(t, task.OnExpired(t.Context(), callback, "task"))
+					require.Equal(t, types.ServerStatusFailed, storedServer(t, db).Status)
+					require.Equal(t, tt.wantJobs, []string(queue))
+				})
+			}
+		})
+	}
 }

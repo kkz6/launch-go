@@ -82,8 +82,7 @@ func TestWaitForSSHRecoversFromArchivedProvisionHandoff(t *testing.T) {
 	require.NoError(t, stale.Handle(ctx))
 	stale.Failed(ctx, errors.New("stale delivery"))
 	active := ProvisionServerJob{Deps: deps, Payload: next}
-	require.NoError(t, active.claim(ctx))
-	require.NotNil(t, active.server)
+	require.NoError(t, active.claim(db))
 	duplicate := ProvisionServerJob{Deps: deps, Payload: next}
 	require.NoError(t, duplicate.Handle(ctx))
 	wait.Failed(ctx, errors.New("lost enqueue acknowledgement"))
