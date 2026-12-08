@@ -15,12 +15,15 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kkz6/launch-go/internal/config"
 	serverconfig "github.com/kkz6/launch-go/internal/modules/server/config"
 	"github.com/kkz6/launch-go/internal/modules/server/dto"
 	"github.com/kkz6/launch-go/internal/modules/server/jobs"
 	"github.com/kkz6/launch-go/internal/modules/server/models"
+	"github.com/kkz6/launch-go/internal/modules/server/providers"
+	"github.com/kkz6/launch-go/internal/modules/server/repositories"
 	"github.com/kkz6/launch-go/internal/modules/server/types"
 	"github.com/kkz6/launch-go/internal/pkg/dbtype"
 	fiberutil "github.com/kkz6/launch-go/internal/pkg/fiber"
@@ -198,6 +201,7 @@ func (s *Service) buildAndDispatchServer(ctx context.Context, teamID, userID str
 	// Set provider data for cloud servers
 	if provider != types.ProviderCustom {
 		server.ServerProviderID = &req.CredentialID
+		server.CloudCreateState = models.CloudCreateReady
 		server.ProviderData = map[string]interface{}{
 			"region": req.Region,
 			"plan":   req.Size,
@@ -933,78 +937,97 @@ fi
 	return script + fmt.Sprintf("printf 'Launch management key authorized. Check status: %%s\\n' '%s'\n", statusURL)
 }
 
-// RetryProvision re-runs a failed server's pipeline from wherever it died.
-// Two distinct failure points to handle:
-//
-//   - Create-on-provider failed: there's no droplet/instance on the cloud
-//     side, and the server never SSH-connected. Re-dispatch CreateOnProvider
-//     so a fresh upstream resource gets created.
-//   - Provisioning failed: the droplet exists, SSH succeeded, but one of the
-//     provision steps blew up. Re-dispatch ProvisionServer.
-//
-// Picking the right branch is what makes the UI "Try again" button do the
-// expected thing — previously we always tried to provision and bailed with
-// "server has not connected successfully" on the more common case.
-//
-// Signature matches ActionFunc.
 func (s *Service) RetryProvision(ctx context.Context, serverID, teamID, userID string) error {
-	_ = userID
-	server, err := s.repos.Server().FindByIDAndTeam(ctx, serverID, teamID)
+	var server models.Server
+	var queued bool
+	var recoveryError error
+	err := s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND team_id = ?", serverID, teamID).First(&server).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fiberutil.NotFound()
+			}
+			return err
+		}
+		if server.ArchivedAt != nil || (server.Status != types.ServerStatusFailed && server.Status != types.ServerStatusStarting) {
+			return fiberutil.Conflict("Provisioning can only be retried on a failed or stalled server.")
+		}
+		if !s.HasQueue() {
+			return ErrQueueNotConfigured
+		}
+		if server.Status == types.ServerStatusStarting {
+			live, err := jobs.ProvisionAttemptHasWork(s.Queue.Inspector(), server.ID, server.ProvisionAttempt)
+			if err != nil || live {
+				return err
+			}
+		}
+		if recoveryError = validateProvisionRetry(&server); recoveryError != nil {
+			if server.Status == types.ServerStatusStarting {
+				return tx.Model(&server).Updates(map[string]any{
+					"status": types.ServerStatusFailed, "provision_error": recoveryError.Error(),
+				}).Error
+			}
+			return recoveryError
+		}
+
+		attempt := max(server.ProvisionAttempt+1, time.Now().UnixMicro())
+		task, err := provisionRetryTask(ctx, tx, &server, userID, attempt)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&server).Updates(map[string]any{
+			"provision_attempt": attempt,
+			"status":            types.ServerStatusStarting,
+			"provision_error":   nil,
+			"progress":          0,
+		}).Error; err != nil {
+			return fmt.Errorf("claim provisioning retry: %w", err)
+		}
+		if _, err := s.Queue.EnqueueContext(ctx, task); err != nil {
+			return fmt.Errorf("enqueue provisioning retry: %w", err)
+		}
+		queued = true
+		return nil
+	})
 	if err != nil {
 		return err
 	}
+	if queued {
+		activity.RecordEvent(ctx, "provision_retry", userID, &server, "Server provisioning was retried")
+	}
+	return recoveryError
+}
 
-	if server.Status != types.ServerStatusFailed {
-		return errors.New("server is not in failed state")
+func validateProvisionRetry(server *models.Server) error {
+	if server.Provider == types.ProviderCustom {
+		return nil
 	}
 
-	// Clear the previous failure reason so the UI no longer shows it once the
-	// new attempt starts. Best-effort — if it fails we still proceed.
-	if err := s.repos.Server().UpdateFields(ctx, serverID, map[string]any{
-		"status":          types.ServerStatusStarting,
-		"provision_error": nil,
-		"progress":        0,
-	}); err != nil {
-		s.LogError(err, "Failed to reset server state before retry", "server_id", serverID)
+	instanceID, err := providers.ProvisionInstanceID(server)
+	if err != nil || server.CloudCreateState == models.CloudCreatePending ||
+		(server.CloudCreateState != models.CloudCreateReady && instanceID == "") {
+		return fiberutil.Conflict(providers.UnconfirmedCreateMessage)
 	}
+	if server.ServerProviderID == nil || *server.ServerProviderID == "" {
+		return fiberutil.Validation("This server needs its cloud provider connection before provisioning can resume.")
+	}
+	return nil
+}
 
-	// Gather SSH key IDs once — both job types accept them.
-	sshKeys, err := s.repos.SSHKey().FindByServer(ctx, serverID)
+func provisionRetryTask(ctx context.Context, tx *gorm.DB, server *models.Server, userID string, attempt int64) (*asynq.Task, error) {
+	sshKeys, err := repositories.NewSSHKeyRepository(tx).FindByServer(ctx, server.ID)
 	if err != nil {
-		s.LogError(err, "Failed to get SSH keys for retry", "server_id", serverID)
+		return nil, fmt.Errorf("load SSH keys for provisioning retry: %w", err)
 	}
-	var sshKeyIDs []string
+	sshKeyIDs := make([]string, 0, len(sshKeys))
 	for _, key := range sshKeys {
 		sshKeyIDs = append(sshKeyIDs, key.ID)
 	}
 
-	// Pick the right branch.
-	// A cloud-provider-backed server that hasn't connected needs the cloud
-	// resource (re)created first. Custom servers don't have a provider id, so
-	// they fall through to the provision-only retry.
-	needsCloudCreate := !server.Connected && server.ServerProviderID != nil && *server.ServerProviderID != ""
-
-	if needsCloudCreate {
-		task, err := jobs.NewCreateOnProviderTask(serverID, teamID, *server.ServerProviderID, nil, sshKeyIDs)
-		if err != nil {
-			return fmt.Errorf("failed to create cloud-provider task: %w", err)
-		}
-		if err := s.EnqueueTask(task); err != nil {
-			return fmt.Errorf("failed to enqueue cloud-provider task: %w", err)
-		}
-		activity.RecordEvent(ctx, "provision_retry", "", server, "Cloud provider create was retried")
-		return nil
+	if server.Provider == types.ProviderCustom {
+		return jobs.NewProvisionServerTask(server.ID, server.TeamID, &userID, sshKeyIDs, attempt)
 	}
-
-	task, err := jobs.NewProvisionServerTask(serverID, teamID, nil, sshKeyIDs)
-	if err != nil {
-		return fmt.Errorf("failed to create provision task: %w", err)
-	}
-	if err := s.EnqueueTask(task); err != nil {
-		return fmt.Errorf("failed to enqueue provision task: %w", err)
-	}
-	activity.RecordEvent(ctx, "provision_retry", "", server, "Server provisioning was retried")
-	return nil
+	return jobs.NewCreateOnProviderTask(server.ID, server.TeamID, *server.ServerProviderID, &userID, sshKeyIDs, attempt)
 }
 
 // BackfillDetectedOS enqueues a job that SSHes into the server, parses

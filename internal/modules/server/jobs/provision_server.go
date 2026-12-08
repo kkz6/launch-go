@@ -2,9 +2,13 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/hibiken/asynq"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/kkz6/launch-go/internal/config"
 	scriptsupport "github.com/kkz6/launch-go/internal/modules/script/support"
@@ -19,6 +23,7 @@ import (
 const TypeProvisionServer = "server:provision"
 
 type ProvisionServerPayload struct {
+	Attempt   int64    `json:"attempt,omitempty"`
 	ServerID  string   `json:"server_id"`
 	TeamID    string   `json:"team_id"`
 	UserID    *string  `json:"user_id,omitempty"`
@@ -37,14 +42,8 @@ func NewProvisionServerJob(p ProvisionServerPayload) pkgjobs.Handler {
 }
 
 func (j *ProvisionServerJob) Handle(ctx context.Context) error {
-	var err error
-	j.server, err = j.Deps.Repos.Server().FindByID(ctx, j.Payload.ServerID)
-	if err != nil {
-		return fmt.Errorf("failed to find server: %w", err)
-	}
-
-	if err := j.Deps.Repos.Server().UpdateStatus(ctx, j.server.ID, types.ServerStatusProvisioning); err != nil {
-		return fmt.Errorf("failed to update server status: %w", err)
+	if err := j.claim(ctx); err != nil || j.server == nil {
+		return err
 	}
 
 	var sshKeyContents []string
@@ -67,11 +66,10 @@ func (j *ProvisionServerJob) Handle(ctx context.Context) error {
 	serverDefaults := config.ServerDefaults()
 	setupScripts := interpolateProvisioningScripts(j.server)
 
-	// Branch on server type — docker servers run the docker provisioning task,
-	// everything else uses the existing fresh-server (PHP-stack) task.
 	var task taskrunner.Task
 	if j.server.Type != nil && *j.server.Type == string(types.ServerTypeDocker) {
 		dockerConfig := tasks.ProvisionDockerServerConfig{
+			ProvisionAttempt: j.Payload.Attempt,
 			ServerID:         j.server.ID,
 			TeamID:           j.server.TeamID,
 			ServerName:       j.server.Name,
@@ -94,6 +92,7 @@ func (j *ProvisionServerJob) Handle(ctx context.Context) error {
 		task = tasks.ProvisionDockerServer(dockerConfig)
 	} else {
 		provisionConfig := tasks.ProvisionFreshServerConfig{
+			ProvisionAttempt: j.Payload.Attempt,
 			ServerID:         j.server.ID,
 			TeamID:           j.server.TeamID,
 			ServerName:       j.server.Name,
@@ -119,11 +118,12 @@ func (j *ProvisionServerJob) Handle(ctx context.Context) error {
 
 	// Create marker handler for real-time progress updates
 	markerHandler := tasks.NewProvisionMarkerHandler(tasks.ProvisionMarkerHandlerConfig{
-		DB:          j.Deps.DB,
-		Broadcaster: j.Deps.Broadcaster,
-		Logger:      j.Deps.Logger,
-		ServerID:    j.server.ID,
-		TeamID:      j.server.TeamID,
+		DB:               j.Deps.DB,
+		Broadcaster:      j.Deps.Broadcaster,
+		Logger:           j.Deps.Logger,
+		ProvisionAttempt: j.Payload.Attempt,
+		ServerID:         j.server.ID,
+		TeamID:           j.server.TeamID,
 	})
 
 	taskModel, err := j.Deps.RunTask(j.server, task).
@@ -151,6 +151,31 @@ func (j *ProvisionServerJob) Handle(ctx context.Context) error {
 	return nil
 }
 
+func (j *ProvisionServerJob) claim(ctx context.Context) error {
+	j.server = nil
+	return j.Deps.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var server models.Server
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Preload("Services").
+			Where("id = ? AND team_id = ?", j.Payload.ServerID, j.Payload.TeamID).First(&server).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if server.ProvisionAttempt != j.Payload.Attempt || server.Status != types.ServerStatusStarting || server.ArchivedAt != nil {
+			return nil
+		}
+		if err := tx.Model(&models.Server{}).Where("id = ?", server.ID).
+			Update("status", types.ServerStatusProvisioning).Error; err != nil {
+			return err
+		}
+		server.Status = types.ServerStatusProvisioning
+		j.server = &server
+		return nil
+	})
+}
+
 // Expand variables after the provider assigned the host's IP, without changing
 // the immutable request snapshot used by subsequent retries.
 func interpolateProvisioningScripts(server *models.Server) []models.ProvisioningScript {
@@ -167,57 +192,26 @@ func (j *ProvisionServerJob) Failed(ctx context.Context, err error) {
 		Str("server_id", j.Payload.ServerID).
 		Msg("failed to provision server")
 
-	if updateErr := j.Deps.Repos.Server().UpdateStatus(ctx, j.Payload.ServerID, types.ServerStatusFailed); updateErr != nil {
-		j.Deps.Logger.Error().Err(updateErr).
-			Msg("failed to update server status to failed")
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	status := types.ServerStatusStarting
+	if j.server != nil {
+		status = types.ServerStatusProvisioning
 	}
-
-	server, findErr := j.Deps.Repos.Server().FindByID(ctx, j.Payload.ServerID)
-	if findErr == nil {
-		j.Deps.BroadcastServerEvent(server, "server.provision_failed", map[string]any{
+	update := j.Deps.DB.WithContext(ctx).Model(&models.Server{}).
+		Where("id = ? AND team_id = ? AND provision_attempt = ? AND status = ? AND archived_at IS NULL",
+			j.Payload.ServerID, j.Payload.TeamID, j.Payload.Attempt, status).
+		Update("status", types.ServerStatusFailed)
+	if update.Error != nil {
+		j.Deps.Logger.Error().Err(update.Error).Msg("failed to update server status to failed")
+		return
+	}
+	if update.RowsAffected != 0 && j.server != nil {
+		j.Deps.BroadcastServerEvent(j.server, "server.provision_failed", map[string]any{
 			"server_id": j.Payload.ServerID,
 			"error":     err.Error(),
 		})
-
-		// Dispatch CleanupFailedServerProvisioning job
-		j.dispatchCleanupJob(server, err.Error())
 	}
-}
-
-// dispatchCleanupJob dispatches the cleanup job for failed provisioning
-func (j *ProvisionServerJob) dispatchCleanupJob(server *models.Server, reason string) {
-	if j.Deps.Queue == nil {
-		j.Deps.Logger.Error().
-			Msg("queue not available, cannot dispatch cleanup job")
-		return
-	}
-
-	serverProviderID := ""
-	if server.ServerProviderID != nil {
-		serverProviderID = *server.ServerProviderID
-	}
-
-	task, err := NewCleanupFailedProvisioningTask(
-		j.Payload.ServerID,
-		j.Payload.TeamID,
-		serverProviderID,
-		j.Payload.UserID,
-		"Provisioning failed: "+reason,
-		false, // Don't delete the record, keep it for debugging
-	)
-	if err != nil {
-		j.Deps.Logger.Error().Err(err).
-			Msg("failed to create cleanup task")
-		return
-	}
-
-	if err := j.Deps.DispatchTask(task); err != nil {
-		return // Error already logged by DispatchTask
-	}
-
-	j.Deps.Logger.Info().
-		Str("server_id", j.Payload.ServerID).
-		Msg("CleanupFailedProvisioning job dispatched")
 }
 
 func getMemoryInMB(server *models.Server) int {
@@ -275,15 +269,17 @@ func getSoftwareStack(server *models.Server) []types.Software {
 
 // NewProvisionServerTask creates an asynq task for provisioning a server.
 // Uses TaskID for deduplication to prevent duplicate provisioning
-func NewProvisionServerTask(serverID, teamID string, userID *string, sshKeyIDs []string) (*asynq.Task, error) {
+func NewProvisionServerTask(serverID, teamID string, userID *string, sshKeyIDs []string, attempt ...int64) (*asynq.Task, error) {
+	taskID, generation := provisionTaskID("provision", serverID, attempt)
 	return pkgjobs.TaskWithID(TypeProvisionServer,
 		ProvisionServerPayload{
+			Attempt:   generation,
 			ServerID:  serverID,
 			TeamID:    teamID,
 			UserID:    userID,
 			SSHKeyIDs: sshKeyIDs,
 		},
-		pkgjobs.Dedup("provision", serverID),
+		taskID,
 	)
 }
 
