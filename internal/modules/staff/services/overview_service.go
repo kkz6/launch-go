@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	authmodels "github.com/kkz6/launch-go/internal/modules/auth/models"
@@ -22,10 +23,7 @@ const (
 	// deployments and failures, are counted.
 	overviewAttentionWindow = 7 * 24 * time.Hour
 	// otherPlanID groups subscriptions whose product matches no configured plan.
-	otherPlanID = "other"
-	// overviewCurrency is the only currency the platform bills in. Orders in
-	// any other currency are historical and are left out of every figure, so
-	// totals never mix currencies under one label.
+	otherPlanID      = "other"
 	overviewCurrency = "USD"
 )
 
@@ -95,7 +93,7 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*staffdto.AdminO
 	}
 
 	t := &tally{}
-	t.do(func() error { return s.populatePlanMix(ctx, overview) })
+	t.do(func() error { return s.populatePlanMix(ctx, overview, now) })
 	s.populateAttention(ctx, t, overview, now)
 	s.populateUsers(ctx, t, overview, startThisMonth, startLastMonth)
 	s.populatePlatform(ctx, t, overview, now)
@@ -110,42 +108,42 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*staffdto.AdminO
 // plan, giving MRR and the per-plan breakdown. Configured plans are listed in
 // catalogue order even when empty. Products that match no plan are grouped as
 // "other" and add nothing to MRR.
-func (s *Service) populatePlanMix(ctx context.Context, overview *staffdto.AdminOverview) error {
-	var products []string
-	err := s.repos.DB().WithContext(ctx).
-		Model(&billingmodels.Subscription{}).
-		Where("status IN ? AND billable_type IN ?",
-			[]billingtypes.SubscriptionStatus{
-				billingtypes.SubscriptionStatusActive,
-				billingtypes.SubscriptionStatusOnTrial,
-			},
-			billingmodels.TeamBillableTypes()).
-		Pluck("product_id", &products).Error
+func (s *Service) populatePlanMix(ctx context.Context, overview *staffdto.AdminOverview, now time.Time) error {
+	groups, err := s.repos.OverviewPlanCounts(ctx, now)
+	if err != nil {
+		return err
+	}
 
 	breakdown := make([]staffdto.OverviewPlan, 0, len(s.plans)+1)
-	planIndex := make(map[string]int, len(s.plans))
+	byProduct := make(map[string]int, len(s.plans))
+	byPlan := make(map[string]int, len(s.plans))
 	for i, plan := range s.plans {
-		planIndex[plan.MonthlyID] = i
+		byProduct[plan.MonthlyID] = i
+		byPlan[plan.ID] = i
 		breakdown = append(breakdown, staffdto.OverviewPlan{PlanID: plan.ID, Name: plan.Name})
 	}
 
 	other := staffdto.OverviewPlan{PlanID: otherPlanID, Name: "Other"}
-	for _, productID := range products {
-		i, known := planIndex[productID]
+	for _, group := range groups {
+		i, known := byProduct[group.ProductID]
+		if group.InvitedPlanID != "" {
+			i, known = byPlan[group.InvitedPlanID]
+		}
 		if !known {
-			other.Subscriptions++
+			other.Subscriptions += group.Count
 			continue
 		}
-		breakdown[i].Subscriptions++
-		breakdown[i].MRRCents += s.plans[i].MonthlyPricing
-		overview.MRRCents += s.plans[i].MonthlyPricing
+		revenue := s.plans[i].MonthlyPricing * group.Count
+		breakdown[i].Subscriptions += group.Count
+		breakdown[i].MRRCents += revenue
+		overview.MRRCents += revenue
 	}
 	if other.Subscriptions > 0 {
 		breakdown = append(breakdown, other)
 	}
 
 	overview.PlanBreakdown = breakdown
-	return err
+	return nil
 }
 
 // populateAttention counts subscriptions that need follow-up: payments past
@@ -222,10 +220,8 @@ func (s *Service) populatePlatform(ctx context.Context, t *tally, overview *staf
 
 	platform := &overview.Platform
 	t.do(func() error {
-		failures, _, err := s.Failures(ctx, "", 0, 0)
-		if err == nil {
-			platform.Failures7d = countFailuresSince(failures.Failures, since)
-		}
+		var err error
+		platform.Failures7d, err = s.repos.CountFailuresBetween(ctx, since, now)
 		return err
 	})
 	platform.Servers = t.count(servers())
@@ -233,18 +229,7 @@ func (s *Service) populatePlatform(ctx context.Context, t *tally, overview *staf
 	platform.ServersProvisioning = t.count(servers().Where("status IN ?", serverProvisioningStatuses))
 	platform.ServersFailed = t.count(servers().Where("status = ?", servertypes.ServerStatusFailed))
 	platform.Sites = t.count(db.Model(&sitemodels.Site{}))
-	platform.Deployments7d = t.count(db.Model(&sitemodels.Deployment{}).Where("created_at >= ?", since))
-}
-
-// countFailuresSince counts failures that happened at or after since.
-func countFailuresSince(failures []staffdto.AdminFailure, since time.Time) int64 {
-	var n int64
-	for i := range failures {
-		if failures[i].When != nil && !failures[i].When.Before(since) {
-			n++
-		}
-	}
-	return n
+	platform.Deployments7d = t.count(db.Model(&sitemodels.Deployment{}).Where("created_at BETWEEN ? AND ?", since, now))
 }
 
 // populateSubscriptionCounts fills the active/trial/new-MTD/cancelled-MTD
@@ -270,7 +255,7 @@ func (s *Service) populateSubscriptionCounts(ctx context.Context, overview *staf
 	}
 	overview.ActiveSubscriptions = active
 
-	trial, err := countSubs("status = ? AND trial_ends_at IS NOT NULL AND trial_ends_at > ?", billingtypes.SubscriptionStatusOnTrial, now)
+	trial, err := countSubs("status = ? AND trial_ends_at > ?", billingtypes.SubscriptionStatusOnTrial, now)
 	if err != nil {
 		return err
 	}
@@ -314,20 +299,16 @@ func (s *Service) populateRevenue(ctx context.Context, overview *staffdto.AdminO
 	return nil
 }
 
-// paidOrders scopes a query to paid team orders billed in the overview
-// currency. Polar reports currency codes in lower case, so the match ignores
-// case.
 func (s *Service) paidOrders(ctx context.Context) *gorm.DB {
 	return s.repos.DB().WithContext(ctx).
 		Model(&billingmodels.Order{}).
-		Where("status = ? AND billable_type IN ?", billingtypes.OrderStatusPaid, billingmodels.TeamBillableTypes()).
-		Where("UPPER(currency) = ?", overviewCurrency)
+		Where("status = ? AND billable_type IN ?", billingtypes.OrderStatusPaid, billingmodels.TeamBillableTypes())
 }
 
 // sumPaidOrders sums Total over paid orders. When `window` is nil it sums all
 // paid orders; otherwise it sums orders with ordered_at in [from, to).
 func (s *Service) sumPaidOrders(ctx context.Context, window *time.Time, from, to time.Time) (int64, error) {
-	query := s.paidOrders(ctx)
+	query := s.paidOrders(ctx).Where("UPPER(currency) = ?", overviewCurrency)
 
 	if window != nil {
 		query = query.Where("ordered_at >= ? AND ordered_at < ?", from, to)
@@ -374,7 +355,7 @@ func (s *Service) populateRecentPayments(ctx context.Context, overview *staffdto
 			TeamID:    order.BillableID,
 			TeamName:  teamNames[order.BillableID],
 			Total:     order.Total,
-			Currency:  overviewCurrency,
+			Currency:  strings.ToUpper(order.Currency),
 			OrderedAt: &orderedAt,
 		})
 	}

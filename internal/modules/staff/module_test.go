@@ -33,7 +33,7 @@ func TestNewModulePricesMRRFromConfiguredPolarProducts(t *testing.T) {
 	// Subscription and Order share an index name, which sqlite scopes per
 	// database; the second table is still created.
 	for _, model := range []any{
-		&billingmodels.Subscription{}, &billingmodels.Order{}, &authmodels.Team{}, &authmodels.User{},
+		&billingmodels.Subscription{}, &billingmodels.Order{}, &authmodels.Team{}, &authmodels.User{}, &authmodels.PlatformInvitation{},
 		&servermodels.Server{}, &servermodels.Task{}, &sitemodels.Site{}, &sitemodels.Deployment{},
 	} {
 		if err := db.AutoMigrate(model); err != nil && !strings.Contains(err.Error(), "already exists") {

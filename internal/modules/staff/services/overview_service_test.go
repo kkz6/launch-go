@@ -48,6 +48,7 @@ func setupOverviewDB(t *testing.T) *gorm.DB {
 		&billingmodels.Order{},
 		&authmodels.Team{},
 		&authmodels.User{},
+		&authmodels.PlatformInvitation{},
 		&servermodels.Server{},
 		&servermodels.Task{},
 		&sitemodels.Site{},
@@ -227,9 +228,6 @@ func TestOverview_EmptyDefaultsToUSD(t *testing.T) {
 	assert.Equal(t, staffdto.OverviewPlatform{}, ov.Platform)
 }
 
-// Older orders were billed in INR; summing them with USD orders under one label
-// showed rupee totals. Every figure counts USD orders only, whatever the case of
-// the stored code.
 func TestOverview_CountsOnlyUSDOrders(t *testing.T) {
 	db := setupOverviewDB(t)
 	svc := NewService(repositories.NewRegistry(db))
@@ -243,7 +241,7 @@ func TestOverview_CountsOnlyUSDOrders(t *testing.T) {
 		newOrder(team.ID, "ord_usd_lower", 699, "usd", billingtypes.OrderStatusPaid, now.Add(-time.Hour)),
 		newOrder(team.ID, "ord_usd_upper", 199, "USD", billingtypes.OrderStatusPaid, now.Add(-2*time.Hour)),
 		newOrder(team.ID, "ord_inr_1", 80983, "INR", billingtypes.OrderStatusPaid, now.Add(-3*time.Hour)),
-		newOrder(team.ID, "ord_inr_2", 50000, "inr", billingtypes.OrderStatusPaid, now.AddDate(0, -7, 0)),
+		newOrder(team.ID, "ord_inr_2", 50000, "inr", billingtypes.OrderStatusPaid, now.AddDate(0, -1, 0)),
 		newOrder(team.ID, "ord_inr_3", 50000, "INR", billingtypes.OrderStatusPaid, now.AddDate(0, -8, 0)),
 	}
 	require.NoError(t, db.Create(&orders).Error)
@@ -255,10 +253,69 @@ func TestOverview_CountsOnlyUSDOrders(t *testing.T) {
 	assert.Equal(t, int64(898), ov.TotalRevenueCents)
 	assert.Equal(t, int64(898), ov.RevenueThisMonthCents)
 	assert.Equal(t, int64(898), ov.RevenueTrend[5].Total)
-	require.Len(t, ov.RecentPayments, 2)
-	for _, payment := range ov.RecentPayments {
-		assert.Equal(t, "USD", payment.Currency)
+	assert.Zero(t, ov.RevenueLastMonthCents)
+	assert.Zero(t, ov.RevenueTrend[4].Total)
+	require.Len(t, ov.RecentPayments, len(orders))
+	for i, order := range orders {
+		assert.Equal(t, strings.ToUpper(order.Currency), ov.RecentPayments[i].Currency)
+		assert.Equal(t, order.Total, ov.RecentPayments[i].Total)
 	}
+}
+
+func TestOverview_RecoversOnlyUnambiguousInvitedTrialPlans(t *testing.T) {
+	db := setupOverviewDB(t)
+	svc := NewService(repositories.NewRegistry(db))
+	svc.SetPlans(billingmodels.PlansFromConfig("", "prod_compact", "prod_turbo"))
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	end := now.Add(30 * 24 * time.Hour)
+
+	for _, id := range []string{"legacy", "ambiguous", "provider", "explicit", "pending", "different-end", "organisation", "foreign"} {
+		user := authmodels.User{Name: id, Email: id + "@example.test"}
+		require.NoError(t, db.Create(&user).Error)
+		team := authmodels.Team{UserID: user.ID, Name: id, PersonalTeam: id != "organisation"}
+		require.NoError(t, db.Create(&team).Error)
+
+		invite := seedInvitation(t, db, func(p *authmodels.PlatformInvitation) {
+			p.Email, p.PlanID, p.TrialEndsAt = strings.ToUpper(user.Email), "compact", end
+			if id == "foreign" {
+				p.Email = "another-owner@example.test"
+			}
+			if id != "pending" {
+				p.AcceptedAt = &now
+			}
+		})
+		if id == "ambiguous" {
+			seedInvitation(t, db, func(p *authmodels.PlatformInvitation) {
+				p.Email, p.PlanID, p.TrialEndsAt, p.AcceptedAt = invite.Email, "turbo", end, &now
+			})
+		}
+		sub := billingmodels.Subscription{
+			BillableID: team.ID, BillableType: billingmodels.BillableTypeTeam,
+			Type: "default", ProviderSubscriptionID: "trial:" + team.ID,
+			Status: billingtypes.SubscriptionStatusOnTrial, TrialEndsAt: &end,
+		}
+		switch id {
+		case "provider":
+			sub.ProviderSubscriptionID = "polar-subscription"
+		case "explicit":
+			sub.ProductID = "prod_turbo"
+		case "different-end":
+			sub.TrialEndsAt = ptrTime(end.Add(time.Hour))
+		}
+		require.NoError(t, db.Create(&sub).Error)
+	}
+
+	overview, err := svc.Overview(ctx, now)
+	require.NoError(t, err)
+	assert.Zero(t, overview.ActiveSubscriptions)
+	assert.EqualValues(t, 8, overview.TrialSubscriptions)
+	assert.EqualValues(t, 2699, overview.MRRCents)
+	assert.Equal(t, []staffdto.OverviewPlan{
+		{PlanID: "compact", Name: "Compact Plan", Subscriptions: 1, MRRCents: 699},
+		{PlanID: "turbo", Name: "Turbo Plan", Subscriptions: 1, MRRCents: 2000},
+		{PlanID: "other", Name: "Other", Subscriptions: 6},
+	}, overview.PlanBreakdown)
 }
 
 func TestOverview_PlanMixAttentionUsersAndPlatform(t *testing.T) {
@@ -284,6 +341,9 @@ func TestOverview_PlanMixAttentionUsersAndPlatform(t *testing.T) {
 		sub("sub_turbo_trial", "prod_turbo", billingtypes.SubscriptionStatusOnTrial, ptrTime(now.Add(3*24*time.Hour))),
 		sub("sub_turbo_later", "prod_turbo", billingtypes.SubscriptionStatusOnTrial, ptrTime(now.Add(10*24*time.Hour))),
 		sub("sub_legacy", "prod_legacy", billingtypes.SubscriptionStatusActive, nil),
+		sub("sub_expired_trial", "prod_turbo", billingtypes.SubscriptionStatusOnTrial, ptrTime(now.Add(-time.Hour))),
+		sub("sub_ending_now", "prod_turbo", billingtypes.SubscriptionStatusOnTrial, &now),
+		sub("sub_undated_trial", "prod_turbo", billingtypes.SubscriptionStatusOnTrial, nil),
 		sub("sub_past_due", "prod_hobby", billingtypes.SubscriptionStatusPastDue, nil),
 		sub("sub_unpaid", "prod_hobby", billingtypes.SubscriptionStatusUnpaid, nil),
 	}).Error)
@@ -350,6 +410,7 @@ func TestOverview_PlanMixAttentionUsersAndPlatform(t *testing.T) {
 	}, ov.PlanBreakdown)
 	assert.Equal(t, hobby.MonthlyPricing+2*turbo.MonthlyPricing, ov.MRRCents)
 
+	assert.Equal(t, int64(2), ov.TrialSubscriptions)
 	assert.Equal(t, int64(2), ov.PastDueSubscriptions)
 	assert.Equal(t, int64(1), ov.TrialsEndingSoon)
 
