@@ -206,6 +206,52 @@ func TestOverview_EmptyDefaultsToUSD(t *testing.T) {
 	assert.Len(t, ov.RevenueTrend, 6)
 }
 
+// Older orders were billed in INR; summing them with USD orders under one label
+// showed rupee totals. Every figure counts USD orders only, whatever the case of
+// the stored code.
+func TestOverview_CountsOnlyUSDOrders(t *testing.T) {
+	db := setupOverviewDB(t)
+	svc := NewService(repositories.NewRegistry(db))
+	svc.SetMonthlyEquivByProduct(map[string]int64{})
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	team := authmodels.Team{Name: "Indigital"}
+	team.ID = "team_indigital000000000000"
+	require.NoError(t, db.Create(&team).Error)
+
+	orders := []billingmodels.Order{
+		newOrder(team.ID, "ord_usd_lower", 699, "usd", billingtypes.OrderStatusPaid, now.Add(-time.Hour)),
+		newOrder(team.ID, "ord_usd_upper", 199, "USD", billingtypes.OrderStatusPaid, now.Add(-2*time.Hour)),
+		newOrder(team.ID, "ord_inr_1", 80983, "INR", billingtypes.OrderStatusPaid, now.Add(-3*time.Hour)),
+		newOrder(team.ID, "ord_inr_2", 50000, "inr", billingtypes.OrderStatusPaid, now.AddDate(0, -7, 0)),
+		newOrder(team.ID, "ord_inr_3", 50000, "INR", billingtypes.OrderStatusPaid, now.AddDate(0, -8, 0)),
+	}
+	require.NoError(t, db.Create(&orders).Error)
+
+	ov, err := svc.Overview(context.Background(), now)
+	require.NoError(t, err)
+
+	assert.Equal(t, "USD", ov.Currency)
+	assert.Equal(t, int64(898), ov.TotalRevenueCents)
+	assert.Equal(t, int64(898), ov.RevenueThisMonthCents)
+	assert.Equal(t, int64(898), ov.RevenueTrend[5].Total)
+	require.Len(t, ov.RecentPayments, 2)
+	for _, payment := range ov.RecentPayments {
+		assert.Equal(t, "USD", payment.Currency)
+	}
+}
+
+func TestMonthlyEquivFromPlans(t *testing.T) {
+	plans := billingmodels.PlansFromConfig("prod_hobby", "", "prod_turbo")
+	prices := MonthlyEquivFromPlans(plans)
+
+	assert.Equal(t, map[string]int64{
+		"prod_hobby": plans[0].MonthlyPricing,
+		"prod_turbo": plans[2].MonthlyPricing,
+	}, prices)
+	assert.Empty(t, MonthlyEquivFromPlans(billingmodels.DefaultPlans()))
+}
+
 func newOrder(teamID, providerID string, total int64, currency string, status billingtypes.OrderStatus, orderedAt time.Time) billingmodels.Order {
 	return billingmodels.Order{
 		BillableType:    billingmodels.BillableTypeTeam,

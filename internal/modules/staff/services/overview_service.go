@@ -2,20 +2,22 @@ package services
 
 import (
 	"context"
-	"sort"
 	"time"
 
 	authmodels "github.com/kkz6/launch-go/internal/modules/auth/models"
 	billingmodels "github.com/kkz6/launch-go/internal/modules/billing/models"
 	billingtypes "github.com/kkz6/launch-go/internal/modules/billing/types"
 	staffdto "github.com/kkz6/launch-go/internal/modules/staff/dto"
+	"gorm.io/gorm"
 )
 
 const (
 	overviewRecentPaymentsLimit = 10
 	overviewTrendMonths         = 6
-	defaultOverviewCurrency     = "USD"
-	monthsPerYear               = 12
+	// overviewCurrency is the only currency the platform bills in. Orders in
+	// any other currency are historical and are left out of every figure, so
+	// totals never mix currencies under one label.
+	overviewCurrency = "USD"
 )
 
 // SetMonthlyEquivByProduct injects the product -> monthly-equivalent-cents map
@@ -25,23 +27,26 @@ func (s *Service) SetMonthlyEquivByProduct(m map[string]int64) {
 	s.monthlyEquivByProduct = m
 }
 
-// monthlyEquivMap returns the product -> monthly-equivalent-cents map, building
-// it from the default plan config on first use. A monthly product maps to its
-// monthly price; a yearly product maps to its yearly price divided by 12.
-func (s *Service) monthlyEquivMap() map[string]int64 {
-	if s.monthlyEquivByProduct != nil {
-		return s.monthlyEquivByProduct
-	}
-
-	built := make(map[string]int64)
-	for _, plan := range billingmodels.DefaultPlans() {
+// MonthlyEquivFromPlans maps each plan's Polar product id to its monthly price
+// in cents. Plans without a configured product id are skipped.
+func MonthlyEquivFromPlans(plans []billingmodels.Plan) map[string]int64 {
+	built := make(map[string]int64, len(plans))
+	for _, plan := range plans {
 		if plan.MonthlyID != "" {
 			built[plan.MonthlyID] = plan.MonthlyPricing
 		}
 	}
-
-	s.monthlyEquivByProduct = built
 	return built
+}
+
+// monthlyEquivMap returns the product -> monthly-equivalent-cents map. The
+// module injects it from config; the fallback only covers callers that never
+// wired one.
+func (s *Service) monthlyEquivMap() map[string]int64 {
+	if s.monthlyEquivByProduct == nil {
+		s.monthlyEquivByProduct = MonthlyEquivFromPlans(billingmodels.DefaultPlans())
+	}
+	return s.monthlyEquivByProduct
 }
 
 // Overview computes the revenue/MRR dashboard from existing billing data.
@@ -55,7 +60,7 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*staffdto.AdminO
 	startLastMonth := startThisMonth.AddDate(0, -1, 0)
 
 	overview := &staffdto.AdminOverview{
-		Currency:       defaultOverviewCurrency,
+		Currency:       overviewCurrency,
 		RecentPayments: []staffdto.RecentPayment{},
 		RevenueTrend:   []staffdto.RevenueMonth{},
 	}
@@ -79,10 +84,6 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*staffdto.AdminO
 	}
 
 	if err := s.populateRevenueTrend(ctx, overview, startThisMonth); err != nil {
-		return nil, err
-	}
-
-	if err := s.populateCurrency(ctx, overview); err != nil {
 		return nil, err
 	}
 
@@ -183,12 +184,20 @@ func (s *Service) populateRevenue(ctx context.Context, overview *staffdto.AdminO
 	return nil
 }
 
+// paidOrders scopes a query to paid team orders billed in the overview
+// currency. Polar reports currency codes in lower case, so the match ignores
+// case.
+func (s *Service) paidOrders(ctx context.Context) *gorm.DB {
+	return s.repos.DB().WithContext(ctx).
+		Model(&billingmodels.Order{}).
+		Where("status = ? AND billable_type IN ?", billingtypes.OrderStatusPaid, billingmodels.TeamBillableTypes()).
+		Where("UPPER(currency) = ?", overviewCurrency)
+}
+
 // sumPaidOrders sums Total over paid orders. When `window` is nil it sums all
 // paid orders; otherwise it sums orders with ordered_at in [from, to).
 func (s *Service) sumPaidOrders(ctx context.Context, window *time.Time, from, to time.Time) (int64, error) {
-	query := s.repos.DB().WithContext(ctx).
-		Model(&billingmodels.Order{}).
-		Where("status = ? AND billable_type IN ?", billingtypes.OrderStatusPaid, billingmodels.TeamBillableTypes())
+	query := s.paidOrders(ctx)
 
 	if window != nil {
 		query = query.Where("ordered_at >= ? AND ordered_at < ?", from, to)
@@ -205,9 +214,7 @@ func (s *Service) sumPaidOrders(ctx context.Context, window *time.Time, from, to
 // populateRecentPayments loads the latest paid orders and resolves team names.
 func (s *Service) populateRecentPayments(ctx context.Context, overview *staffdto.AdminOverview) error {
 	var orders []billingmodels.Order
-	err := s.repos.DB().WithContext(ctx).
-		Model(&billingmodels.Order{}).
-		Where("status = ? AND billable_type IN ?", billingtypes.OrderStatusPaid, billingmodels.TeamBillableTypes()).
+	err := s.paidOrders(ctx).
 		Order("ordered_at DESC").
 		Limit(overviewRecentPaymentsLimit).
 		Find(&orders).Error
@@ -237,7 +244,7 @@ func (s *Service) populateRecentPayments(ctx context.Context, overview *staffdto
 			TeamID:    order.BillableID,
 			TeamName:  teamNames[order.BillableID],
 			Total:     order.Total,
-			Currency:  order.Currency,
+			Currency:  overviewCurrency,
 			OrderedAt: &orderedAt,
 		})
 	}
@@ -290,43 +297,6 @@ func (s *Service) populateRevenueTrend(ctx context.Context, overview *staffdto.A
 	}
 
 	overview.RevenueTrend = trend
-	return nil
-}
-
-// populateCurrency sets the dominant currency among paid orders, defaulting to
-// USD when there are no paid orders.
-func (s *Service) populateCurrency(ctx context.Context, overview *staffdto.AdminOverview) error {
-	type currencyCount struct {
-		Currency string
-		Count    int64
-	}
-
-	var rows []currencyCount
-	err := s.repos.DB().WithContext(ctx).
-		Model(&billingmodels.Order{}).
-		Select("currency, COUNT(*) as count").
-		Where("status = ? AND billable_type IN ?", billingtypes.OrderStatusPaid, billingmodels.TeamBillableTypes()).
-		Group("currency").
-		Scan(&rows).Error
-	if err != nil {
-		return err
-	}
-
-	if len(rows) == 0 {
-		return nil
-	}
-
-	sort.Slice(rows, func(a, b int) bool {
-		if rows[a].Count != rows[b].Count {
-			return rows[a].Count > rows[b].Count
-		}
-		return rows[a].Currency < rows[b].Currency
-	})
-
-	if rows[0].Currency != "" {
-		overview.Currency = rows[0].Currency
-	}
-
 	return nil
 }
 
