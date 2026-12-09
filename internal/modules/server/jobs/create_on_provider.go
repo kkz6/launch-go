@@ -51,8 +51,12 @@ var errCloudDeletionIncomplete = errors.New("provider has not finished removing 
 func (j *CreateOnProviderJob) Handle(ctx context.Context) error {
 	j.server = nil
 	var server models.Server
-	if err := j.Deps.DB.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("id = ? AND team_id = ?", j.Payload.ServerID, j.Payload.TeamID).First(&server).Error; err != nil {
+	err := j.Deps.DB.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND team_id = ?", j.Payload.ServerID, j.Payload.TeamID).First(&server).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("%w: %w", errLoadCloudServer, err)
 	}
 	if server.ProvisionAttempt != j.Payload.Attempt || server.ArchivedAt != nil || server.Provider == types.ProviderCustom ||
