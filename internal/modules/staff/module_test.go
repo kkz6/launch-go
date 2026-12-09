@@ -16,6 +16,8 @@ import (
 	authmodels "github.com/kkz6/launch-go/internal/modules/auth/models"
 	billingmodels "github.com/kkz6/launch-go/internal/modules/billing/models"
 	billingtypes "github.com/kkz6/launch-go/internal/modules/billing/types"
+	servermodels "github.com/kkz6/launch-go/internal/modules/server/models"
+	sitemodels "github.com/kkz6/launch-go/internal/modules/site/models"
 	"github.com/kkz6/launch-go/internal/pkg/app"
 )
 
@@ -30,7 +32,10 @@ func TestNewModulePricesMRRFromConfiguredPolarProducts(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, connection.Close()) })
 	// Subscription and Order share an index name, which sqlite scopes per
 	// database; the second table is still created.
-	for _, model := range []any{&billingmodels.Subscription{}, &billingmodels.Order{}, &authmodels.Team{}} {
+	for _, model := range []any{
+		&billingmodels.Subscription{}, &billingmodels.Order{}, &authmodels.Team{}, &authmodels.User{},
+		&servermodels.Server{}, &servermodels.Task{}, &sitemodels.Site{}, &sitemodels.Deployment{},
+	} {
 		if err := db.AutoMigrate(model); err != nil && !strings.Contains(err.Error(), "already exists") {
 			require.NoError(t, err)
 		}

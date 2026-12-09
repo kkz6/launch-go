@@ -12,15 +12,22 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"github.com/kkz6/launch-go/internal/database/serializers"
 	authmodels "github.com/kkz6/launch-go/internal/modules/auth/models"
 	billingmodels "github.com/kkz6/launch-go/internal/modules/billing/models"
 	billingtypes "github.com/kkz6/launch-go/internal/modules/billing/types"
+	servermodels "github.com/kkz6/launch-go/internal/modules/server/models"
+	servertypes "github.com/kkz6/launch-go/internal/modules/server/types"
+	sitemodels "github.com/kkz6/launch-go/internal/modules/site/models"
+	sitetypes "github.com/kkz6/launch-go/internal/modules/site/types"
+	staffdto "github.com/kkz6/launch-go/internal/modules/staff/dto"
 	"github.com/kkz6/launch-go/internal/modules/staff/repositories"
+	basemodels "github.com/kkz6/launch-go/internal/pkg/models"
 )
 
 const (
-	productMonthlyA = "prod_monthly_a" // 699 cents/mo
-	productYearlyB  = "prod_yearly_b"  // 8388 cents/yr -> 699/mo
+	productMonthlyA = "prod_monthly_a" // Compact, 699 cents/mo
+	productMonthlyB = "prod_monthly_b" // Turbo, 699 cents/mo in these tests
 )
 
 func setupOverviewDB(t *testing.T) *gorm.DB {
@@ -35,10 +42,16 @@ func setupOverviewDB(t *testing.T) *gorm.DB {
 	// migrating both in one DB trips a duplicate-index error on the second
 	// table. Migrate each model independently and tolerate that specific
 	// collision — the table itself is still created.
+	require.NoError(t, serializers.SetEncryptionKey([]byte("0123456789abcdef0123456789abcdef")))
 	for _, model := range []any{
 		&billingmodels.Subscription{},
 		&billingmodels.Order{},
 		&authmodels.Team{},
+		&authmodels.User{},
+		&servermodels.Server{},
+		&servermodels.Task{},
+		&sitemodels.Site{},
+		&sitemodels.Deployment{},
 	} {
 		err := db.AutoMigrate(model)
 		if err != nil && !strings.Contains(err.Error(), "already exists") {
@@ -56,11 +69,12 @@ func TestOverview(t *testing.T) {
 	repo := repositories.NewRegistry(db)
 	svc := NewService(repo)
 
-	// Inject a deterministic product -> monthly-equivalent-cents map so the test
-	// does not depend on plan config. Yearly maps to its monthly equivalent.
-	svc.SetMonthlyEquivByProduct(map[string]int64{
-		productMonthlyA: 699,
-		productYearlyB:  8388 / 12, // 699
+	// Inject a fixed plan catalogue so the test does not depend on config. The
+	// plan without a product id is skipped.
+	svc.SetPlans([]billingmodels.Plan{
+		{ID: "compact", Name: "Compact Plan", MonthlyID: productMonthlyA, MonthlyPricing: 699},
+		{ID: "turbo", Name: "Turbo Plan", MonthlyID: productMonthlyB, MonthlyPricing: 699},
+		{ID: "hobby", Name: "Hobby Plan", MonthlyPricing: 199},
 	})
 
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
@@ -91,9 +105,9 @@ func TestOverview(t *testing.T) {
 			BillableType:           billingmodels.BillableTypeTeamLegacy,
 			BillableID:             team2.ID,
 			Type:                   "default",
-			ProviderSubscriptionID: "sub_active_yearly",
+			ProviderSubscriptionID: "sub_active_turbo",
 			Status:                 billingtypes.SubscriptionStatusActive,
-			ProductID:              productYearlyB,
+			ProductID:              productMonthlyB,
 			CreatedAt:              twoMonthsAgo, // not MTD
 		},
 		{
@@ -139,9 +153,13 @@ func TestOverview(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, ov)
 
-	// MRR = monthly(699) + yearly-monthly-equiv(699) = 1398. Trial excluded? No:
-	// spec says MRR loads active + on_trial. Trial sub product is monthlyA (699).
+	// MRR prices active and trialing subscriptions: Compact (active + trial)
+	// and Turbo (active), 699 each.
 	assert.Equal(t, int64(699+699+699), ov.MRRCents)
+	assert.Equal(t, []staffdto.OverviewPlan{
+		{PlanID: "compact", Name: "Compact Plan", Subscriptions: 2, MRRCents: 1398},
+		{PlanID: "turbo", Name: "Turbo Plan", Subscriptions: 1, MRRCents: 699},
+	}, ov.PlanBreakdown)
 
 	// Active = status active only; trial = on_trial with future trial end.
 	assert.Equal(t, int64(2), ov.ActiveSubscriptions)
@@ -194,7 +212,6 @@ func TestOverview(t *testing.T) {
 func TestOverview_EmptyDefaultsToUSD(t *testing.T) {
 	db := setupOverviewDB(t)
 	svc := NewService(repositories.NewRegistry(db))
-	svc.SetMonthlyEquivByProduct(map[string]int64{})
 
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	ov, err := svc.Overview(context.Background(), now)
@@ -204,6 +221,10 @@ func TestOverview_EmptyDefaultsToUSD(t *testing.T) {
 	assert.Equal(t, int64(0), ov.TotalRevenueCents)
 	assert.Empty(t, ov.RecentPayments)
 	assert.Len(t, ov.RevenueTrend, 6)
+	assert.Empty(t, ov.PlanBreakdown)
+	assert.Len(t, ov.SignupTrend, 6)
+	assert.Empty(t, ov.RecentSignups)
+	assert.Equal(t, staffdto.OverviewPlatform{}, ov.Platform)
 }
 
 // Older orders were billed in INR; summing them with USD orders under one label
@@ -212,7 +233,6 @@ func TestOverview_EmptyDefaultsToUSD(t *testing.T) {
 func TestOverview_CountsOnlyUSDOrders(t *testing.T) {
 	db := setupOverviewDB(t)
 	svc := NewService(repositories.NewRegistry(db))
-	svc.SetMonthlyEquivByProduct(map[string]int64{})
 
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	team := authmodels.Team{Name: "Indigital"}
@@ -241,15 +261,131 @@ func TestOverview_CountsOnlyUSDOrders(t *testing.T) {
 	}
 }
 
-func TestMonthlyEquivFromPlans(t *testing.T) {
-	plans := billingmodels.PlansFromConfig("prod_hobby", "", "prod_turbo")
-	prices := MonthlyEquivFromPlans(plans)
+func TestOverview_PlanMixAttentionUsersAndPlatform(t *testing.T) {
+	db := setupOverviewDB(t)
+	svc := NewService(repositories.NewRegistry(db))
+	// Compact has no product id configured, so it is left out of the mix.
+	svc.SetPlans(billingmodels.PlansFromConfig("prod_hobby", "", "prod_turbo"))
 
-	assert.Equal(t, map[string]int64{
-		"prod_hobby": plans[0].MonthlyPricing,
-		"prod_turbo": plans[2].MonthlyPricing,
-	}, prices)
-	assert.Empty(t, MonthlyEquivFromPlans(billingmodels.DefaultPlans()))
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	sub := func(id, product string, status billingtypes.SubscriptionStatus, trialEndsAt *time.Time) billingmodels.Subscription {
+		return billingmodels.Subscription{
+			BillableType:           billingmodels.BillableTypeTeam,
+			BillableID:             "team_" + id,
+			Type:                   "default",
+			ProviderSubscriptionID: id,
+			Status:                 status,
+			ProductID:              product,
+			TrialEndsAt:            trialEndsAt,
+		}
+	}
+	require.NoError(t, db.Create(&[]billingmodels.Subscription{
+		sub("sub_hobby", "prod_hobby", billingtypes.SubscriptionStatusActive, nil),
+		sub("sub_turbo_trial", "prod_turbo", billingtypes.SubscriptionStatusOnTrial, ptrTime(now.Add(3*24*time.Hour))),
+		sub("sub_turbo_later", "prod_turbo", billingtypes.SubscriptionStatusOnTrial, ptrTime(now.Add(10*24*time.Hour))),
+		sub("sub_legacy", "prod_legacy", billingtypes.SubscriptionStatusActive, nil),
+		sub("sub_past_due", "prod_hobby", billingtypes.SubscriptionStatusPastDue, nil),
+		sub("sub_unpaid", "prod_hobby", billingtypes.SubscriptionStatusUnpaid, nil),
+	}).Error)
+
+	user := func(id, name string, createdAt time.Time) authmodels.User {
+		return authmodels.User{
+			BaseModel: basemodels.BaseModel{ID: id, CreatedAt: &createdAt},
+			Name:      name,
+			Email:     id + "@example.test",
+		}
+	}
+	require.NoError(t, db.Create(&[]authmodels.User{
+		user("u_this_month", "Maya", now.Add(-24*time.Hour)),
+		user("u_last_month", "Daniel", time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC)),
+		user("u_old", "Priya", time.Date(2026, 3, 2, 0, 0, 0, 0, time.UTC)),
+	}).Error)
+
+	recently := now.Add(-2 * 24 * time.Hour)
+	longAgo := now.Add(-10 * 24 * time.Hour)
+	server := func(id string, status servertypes.ServerStatus, updatedAt time.Time, archived bool) servermodels.Server {
+		created := updatedAt
+		srv := servermodels.Server{
+			BaseModel: basemodels.BaseModel{ID: id, CreatedAt: &created, UpdatedAt: &updatedAt},
+			Name:      id,
+			Status:    status,
+		}
+		if archived {
+			srv.ArchivedAt = &updatedAt
+		}
+		return srv
+	}
+	require.NoError(t, db.Create(&[]servermodels.Server{
+		server("srv_running", servertypes.ServerStatusRunning, longAgo, false),
+		server("srv_provisioning", servertypes.ServerStatusProvisioning, recently, false),
+		server("srv_awaiting", servertypes.ServerStatusAwaitingConnection, recently, false),
+		server("srv_failed_recent", servertypes.ServerStatusFailed, recently, false),
+		server("srv_failed_old", servertypes.ServerStatusFailed, longAgo, false),
+		server("srv_archived", servertypes.ServerStatusStopped, recently, true),
+	}).Error)
+
+	for i, createdAt := range []time.Time{recently, longAgo} {
+		site := sitemodels.Site{BaseModel: basemodels.BaseModel{ID: []string{"site_a", "site_b"}[i], CreatedAt: &createdAt}}
+		site.ServerID = "srv_running"
+		site.TeamID = "team_a"
+		require.NoError(t, db.Create(&site).Error)
+
+		deployment := sitemodels.Deployment{
+			BaseModel: basemodels.BaseModel{ID: []string{"dep_recent", "dep_old"}[i], CreatedAt: &createdAt, UpdatedAt: &createdAt},
+			Status:    sitetypes.DeploymentStatusFinished,
+		}
+		deployment.SiteID = site.ID
+		deployment.TeamID = site.TeamID
+		require.NoError(t, db.Create(&deployment).Error)
+	}
+
+	ov, err := svc.Overview(context.Background(), now)
+	require.NoError(t, err)
+
+	hobby, turbo := billingmodels.PlansFromConfig("", "", "")[0], billingmodels.PlansFromConfig("", "", "")[2]
+	assert.Equal(t, []staffdto.OverviewPlan{
+		{PlanID: "hobby", Name: hobby.Name, Subscriptions: 1, MRRCents: hobby.MonthlyPricing},
+		{PlanID: "turbo", Name: turbo.Name, Subscriptions: 2, MRRCents: 2 * turbo.MonthlyPricing},
+		{PlanID: "other", Name: "Other", Subscriptions: 1},
+	}, ov.PlanBreakdown)
+	assert.Equal(t, hobby.MonthlyPricing+2*turbo.MonthlyPricing, ov.MRRCents)
+
+	assert.Equal(t, int64(2), ov.PastDueSubscriptions)
+	assert.Equal(t, int64(1), ov.TrialsEndingSoon)
+
+	assert.Equal(t, int64(3), ov.TotalUsers)
+	assert.Equal(t, int64(1), ov.NewUsersThisMonth)
+	assert.Equal(t, int64(1), ov.NewUsersLastMonth)
+	assert.Equal(t, []staffdto.CountMonth{
+		{Month: "2026-01"}, {Month: "2026-02"}, {Month: "2026-03", Count: 1},
+		{Month: "2026-04"}, {Month: "2026-05", Count: 1}, {Month: "2026-06", Count: 1},
+	}, ov.SignupTrend)
+	require.Len(t, ov.RecentSignups, 3)
+	assert.Equal(t, "Maya", ov.RecentSignups[0].Name)
+	assert.Equal(t, "u_this_month@example.test", ov.RecentSignups[0].Email)
+	assert.Equal(t, "Priya", ov.RecentSignups[2].Name)
+
+	assert.Equal(t, staffdto.OverviewPlatform{
+		Servers:             5,
+		ServersRunning:      1,
+		ServersProvisioning: 2,
+		ServersFailed:       2,
+		Sites:               2,
+		Deployments7d:       1,
+		Failures7d:          1,
+	}, ov.Platform)
+}
+
+// The overview gathers many independent figures; the first query that fails
+// is reported instead of a partly filled dashboard.
+func TestOverview_ReportsAFailedQuery(t *testing.T) {
+	db := setupOverviewDB(t)
+	svc := NewService(repositories.NewRegistry(db))
+	require.NoError(t, db.Migrator().DropTable(&authmodels.User{}))
+
+	ov, err := svc.Overview(context.Background(), time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC))
+	require.Error(t, err)
+	assert.Nil(t, ov)
 }
 
 func newOrder(teamID, providerID string, total int64, currency string, status billingtypes.OrderStatus, orderedAt time.Time) billingmodels.Order {

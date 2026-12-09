@@ -51,12 +51,10 @@ func NewModule(b *app.Builder) *Module {
 		service.SetJWTSecret(deps.Config.JWT.Secret)
 		// MRR matches subscriptions by Polar product id, which only config
 		// knows. Without this the plan catalogue has empty ids and MRR is 0.
-		service.SetMonthlyEquivByProduct(services.MonthlyEquivFromPlans(
-			billingmodels.PlansFromConfig(
-				deps.Config.Billing.Polar.ProductHobby,
-				deps.Config.Billing.Polar.ProductCompact,
-				deps.Config.Billing.Polar.ProductTurbo,
-			),
+		service.SetPlans(billingmodels.PlansFromConfig(
+			deps.Config.Billing.Polar.ProductHobby,
+			deps.Config.Billing.Polar.ProductCompact,
+			deps.Config.Billing.Polar.ProductTurbo,
 		))
 	}
 

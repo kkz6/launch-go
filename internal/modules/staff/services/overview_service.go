@@ -7,36 +7,56 @@ import (
 	authmodels "github.com/kkz6/launch-go/internal/modules/auth/models"
 	billingmodels "github.com/kkz6/launch-go/internal/modules/billing/models"
 	billingtypes "github.com/kkz6/launch-go/internal/modules/billing/types"
+	servermodels "github.com/kkz6/launch-go/internal/modules/server/models"
+	servertypes "github.com/kkz6/launch-go/internal/modules/server/types"
+	sitemodels "github.com/kkz6/launch-go/internal/modules/site/models"
 	staffdto "github.com/kkz6/launch-go/internal/modules/staff/dto"
 	"gorm.io/gorm"
 )
 
 const (
 	overviewRecentPaymentsLimit = 10
+	overviewRecentSignupsLimit  = 6
 	overviewTrendMonths         = 6
+	// overviewAttentionWindow is how far ahead trial endings, and how far back
+	// deployments and failures, are counted.
+	overviewAttentionWindow = 7 * 24 * time.Hour
+	// otherPlanID groups subscriptions whose product matches no configured plan.
+	otherPlanID = "other"
 	// overviewCurrency is the only currency the platform bills in. Orders in
 	// any other currency are historical and are left out of every figure, so
 	// totals never mix currencies under one label.
 	overviewCurrency = "USD"
 )
 
-// SetMonthlyEquivByProduct injects the product -> monthly-equivalent-cents map
-// used to compute MRR. The module builds it from the configured Polar product
-// ids; tests inject a fixed map. Without it MRR is 0.
-func (s *Service) SetMonthlyEquivByProduct(m map[string]int64) {
-	s.monthlyEquivByProduct = m
-}
-
-// MonthlyEquivFromPlans maps each plan's Polar product id to its monthly price
-// in cents. Plans without a configured product id are skipped.
-func MonthlyEquivFromPlans(plans []billingmodels.Plan) map[string]int64 {
-	built := make(map[string]int64, len(plans))
+// SetPlans injects the plan catalogue, with Polar product ids from config,
+// used to price MRR and group subscriptions by plan. Plans without a product
+// id are skipped. Without any plans MRR is 0.
+func (s *Service) SetPlans(plans []billingmodels.Plan) {
+	s.plans = make([]billingmodels.Plan, 0, len(plans))
 	for _, plan := range plans {
 		if plan.MonthlyID != "" {
-			built[plan.MonthlyID] = plan.MonthlyPricing
+			s.plans = append(s.plans, plan)
 		}
 	}
-	return built
+}
+
+// tally gathers many independent figures and keeps the first query error, so
+// the overview checks for failure once rather than after every query.
+type tally struct{ err error }
+
+// do runs fn unless an earlier step failed.
+func (t *tally) do(fn func() error) {
+	if t.err == nil {
+		t.err = fn()
+	}
+}
+
+// count runs a count query unless an earlier step failed.
+func (t *tally) count(query *gorm.DB) int64 {
+	var n int64
+	t.do(func() error { return query.Count(&n).Error })
+	return n
 }
 
 // Overview computes the revenue/MRR dashboard from existing billing data.
@@ -53,13 +73,10 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*staffdto.AdminO
 		Currency:       overviewCurrency,
 		RecentPayments: []staffdto.RecentPayment{},
 		RevenueTrend:   []staffdto.RevenueMonth{},
+		PlanBreakdown:  []staffdto.OverviewPlan{},
+		SignupTrend:    []staffdto.CountMonth{},
+		RecentSignups:  []staffdto.RecentSignup{},
 	}
-
-	mrr, err := s.calculateMRR(ctx)
-	if err != nil {
-		return nil, err
-	}
-	overview.MRRCents = mrr
 
 	if err := s.populateSubscriptionCounts(ctx, overview, now, startThisMonth); err != nil {
 		return nil, err
@@ -77,14 +94,23 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*staffdto.AdminO
 		return nil, err
 	}
 
+	t := &tally{}
+	t.do(func() error { return s.populatePlanMix(ctx, overview) })
+	s.populateAttention(ctx, t, overview, now)
+	s.populateUsers(ctx, t, overview, startThisMonth, startLastMonth)
+	s.populatePlatform(ctx, t, overview, now)
+	if t.err != nil {
+		return nil, t.err
+	}
+
 	return overview, nil
 }
 
-// calculateMRR sums the monthly-equivalent price of every active/on_trial team
-// subscription. Unknown products contribute 0.
-func (s *Service) calculateMRR(ctx context.Context) (int64, error) {
-	priceByProduct := s.monthlyEquivByProduct
-
+// populatePlanMix prices every active and trialing team subscription by its
+// plan, giving MRR and the per-plan breakdown. Configured plans are listed in
+// catalogue order even when empty. Products that match no plan are grouped as
+// "other" and add nothing to MRR.
+func (s *Service) populatePlanMix(ctx context.Context, overview *staffdto.AdminOverview) error {
 	var products []string
 	err := s.repos.DB().WithContext(ctx).
 		Model(&billingmodels.Subscription{}).
@@ -95,16 +121,130 @@ func (s *Service) calculateMRR(ctx context.Context) (int64, error) {
 			},
 			billingmodels.TeamBillableTypes()).
 		Pluck("product_id", &products).Error
-	if err != nil {
-		return 0, err
+
+	breakdown := make([]staffdto.OverviewPlan, 0, len(s.plans)+1)
+	planIndex := make(map[string]int, len(s.plans))
+	for i, plan := range s.plans {
+		planIndex[plan.MonthlyID] = i
+		breakdown = append(breakdown, staffdto.OverviewPlan{PlanID: plan.ID, Name: plan.Name})
 	}
 
-	var mrr int64
+	other := staffdto.OverviewPlan{PlanID: otherPlanID, Name: "Other"}
 	for _, productID := range products {
-		mrr += priceByProduct[productID]
+		i, known := planIndex[productID]
+		if !known {
+			other.Subscriptions++
+			continue
+		}
+		breakdown[i].Subscriptions++
+		breakdown[i].MRRCents += s.plans[i].MonthlyPricing
+		overview.MRRCents += s.plans[i].MonthlyPricing
+	}
+	if other.Subscriptions > 0 {
+		breakdown = append(breakdown, other)
 	}
 
-	return mrr, nil
+	overview.PlanBreakdown = breakdown
+	return err
+}
+
+// populateAttention counts subscriptions that need follow-up: payments past
+// due, and trials that end within the attention window.
+func (s *Service) populateAttention(ctx context.Context, t *tally, overview *staffdto.AdminOverview, now time.Time) {
+	subscriptions := func() *gorm.DB {
+		return s.repos.DB().WithContext(ctx).
+			Model(&billingmodels.Subscription{}).
+			Where("billable_type IN ?", billingmodels.TeamBillableTypes())
+	}
+
+	overview.PastDueSubscriptions = t.count(subscriptions().Where("status IN ?",
+		[]billingtypes.SubscriptionStatus{
+			billingtypes.SubscriptionStatusPastDue,
+			billingtypes.SubscriptionStatusUnpaid,
+		}))
+	overview.TrialsEndingSoon = t.count(subscriptions().Where(
+		"status = ? AND trial_ends_at > ? AND trial_ends_at <= ?",
+		billingtypes.SubscriptionStatusOnTrial, now, now.Add(overviewAttentionWindow)))
+}
+
+// populateUsers fills the user totals, the six-month sign-up trend, and the
+// newest accounts.
+func (s *Service) populateUsers(ctx context.Context, t *tally, overview *staffdto.AdminOverview, startThisMonth, startLastMonth time.Time) {
+	users := func() *gorm.DB {
+		return s.repos.DB().WithContext(ctx).Model(&authmodels.User{})
+	}
+
+	overview.TotalUsers = t.count(users())
+	overview.NewUsersThisMonth = t.count(users().Where("created_at >= ?", startThisMonth))
+	overview.NewUsersLastMonth = t.count(users().Where("created_at >= ? AND created_at < ?", startLastMonth, startThisMonth))
+
+	for i := overviewTrendMonths - 1; i >= 0; i-- {
+		monthStart := startThisMonth.AddDate(0, -i, 0)
+		overview.SignupTrend = append(overview.SignupTrend, staffdto.CountMonth{
+			Month: monthStart.Format("2006-01"),
+			Count: t.count(users().Where("created_at >= ? AND created_at < ?", monthStart, monthStart.AddDate(0, 1, 0))),
+		})
+	}
+
+	var recent []authmodels.User
+	t.do(func() error {
+		return users().Order("created_at DESC").Limit(overviewRecentSignupsLimit).Find(&recent).Error
+	})
+	for i := range recent {
+		overview.RecentSignups = append(overview.RecentSignups, staffdto.RecentSignup{
+			ID:        recent[i].ID,
+			Name:      recent[i].Name,
+			Email:     recent[i].Email,
+			CreatedAt: recent[i].CreatedAt,
+		})
+	}
+}
+
+// serverProvisioningStatuses are the states of a server that is still being
+// set up.
+var serverProvisioningStatuses = []servertypes.ServerStatus{
+	servertypes.ServerStatusNew,
+	servertypes.ServerStatusStarting,
+	servertypes.ServerStatusProvisioning,
+	servertypes.ServerStatusAwaitingConnection,
+}
+
+// populatePlatform summarises servers by status, sites, and the deployments
+// and failures of the past week. Failures reuse the Failures tab's rules so the
+// two never disagree.
+func (s *Service) populatePlatform(ctx context.Context, t *tally, overview *staffdto.AdminOverview, now time.Time) {
+	since := now.Add(-overviewAttentionWindow)
+	db := s.repos.DB().WithContext(ctx)
+	servers := func() *gorm.DB {
+		return db.Model(&servermodels.Server{}).
+			Where("archived_at IS NULL AND status <> ?", servertypes.ServerStatusArchived)
+	}
+
+	platform := &overview.Platform
+	t.do(func() error {
+		failures, _, err := s.Failures(ctx, "", 0, 0)
+		if err == nil {
+			platform.Failures7d = countFailuresSince(failures.Failures, since)
+		}
+		return err
+	})
+	platform.Servers = t.count(servers())
+	platform.ServersRunning = t.count(servers().Where("status = ?", servertypes.ServerStatusRunning))
+	platform.ServersProvisioning = t.count(servers().Where("status IN ?", serverProvisioningStatuses))
+	platform.ServersFailed = t.count(servers().Where("status = ?", servertypes.ServerStatusFailed))
+	platform.Sites = t.count(db.Model(&sitemodels.Site{}))
+	platform.Deployments7d = t.count(db.Model(&sitemodels.Deployment{}).Where("created_at >= ?", since))
+}
+
+// countFailuresSince counts failures that happened at or after since.
+func countFailuresSince(failures []staffdto.AdminFailure, since time.Time) int64 {
+	var n int64
+	for i := range failures {
+		if failures[i].When != nil && !failures[i].When.Before(since) {
+			n++
+		}
+	}
+	return n
 }
 
 // populateSubscriptionCounts fills the active/trial/new-MTD/cancelled-MTD
