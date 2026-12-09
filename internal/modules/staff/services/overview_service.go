@@ -21,8 +21,8 @@ const (
 )
 
 // SetMonthlyEquivByProduct injects the product -> monthly-equivalent-cents map
-// used to compute MRR. Tests use this to control pricing without depending on
-// plan config; in production the map is built lazily from the default plans.
+// used to compute MRR. The module builds it from the configured Polar product
+// ids; tests inject a fixed map. Without it MRR is 0.
 func (s *Service) SetMonthlyEquivByProduct(m map[string]int64) {
 	s.monthlyEquivByProduct = m
 }
@@ -37,16 +37,6 @@ func MonthlyEquivFromPlans(plans []billingmodels.Plan) map[string]int64 {
 		}
 	}
 	return built
-}
-
-// monthlyEquivMap returns the product -> monthly-equivalent-cents map. The
-// module injects it from config; the fallback only covers callers that never
-// wired one.
-func (s *Service) monthlyEquivMap() map[string]int64 {
-	if s.monthlyEquivByProduct == nil {
-		s.monthlyEquivByProduct = MonthlyEquivFromPlans(billingmodels.DefaultPlans())
-	}
-	return s.monthlyEquivByProduct
 }
 
 // Overview computes the revenue/MRR dashboard from existing billing data.
@@ -93,7 +83,7 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*staffdto.AdminO
 // calculateMRR sums the monthly-equivalent price of every active/on_trial team
 // subscription. Unknown products contribute 0.
 func (s *Service) calculateMRR(ctx context.Context) (int64, error) {
-	priceByProduct := s.monthlyEquivMap()
+	priceByProduct := s.monthlyEquivByProduct
 
 	var products []string
 	err := s.repos.DB().WithContext(ctx).
