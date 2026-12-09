@@ -440,13 +440,23 @@ func TestOverview_PlanMixAttentionUsersAndPlatform(t *testing.T) {
 // The overview gathers many independent figures; the first query that fails
 // is reported instead of a partly filled dashboard.
 func TestOverview_ReportsAFailedQuery(t *testing.T) {
-	db := setupOverviewDB(t)
-	svc := NewService(repositories.NewRegistry(db))
-	require.NoError(t, db.Migrator().DropTable(&authmodels.User{}))
+	for _, tt := range []struct {
+		name  string
+		table any
+	}{
+		{"recent signups", &authmodels.User{}},
+		{"service installation failures", &servermodels.Task{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db := setupOverviewDB(t)
+			svc := NewService(repositories.NewRegistry(db))
+			require.NoError(t, db.Migrator().DropTable(tt.table))
 
-	ov, err := svc.Overview(context.Background(), time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC))
-	require.Error(t, err)
-	assert.Nil(t, ov)
+			ov, err := svc.Overview(context.Background(), time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC))
+			require.Error(t, err)
+			assert.Nil(t, ov)
+		})
+	}
 }
 
 func newOrder(teamID, providerID string, total int64, currency string, status billingtypes.OrderStatus, orderedAt time.Time) billingmodels.Order {
