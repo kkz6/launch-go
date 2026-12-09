@@ -51,8 +51,12 @@ var errCloudDeletionIncomplete = errors.New("provider has not finished removing 
 func (j *CreateOnProviderJob) Handle(ctx context.Context) error {
 	j.server = nil
 	var server models.Server
-	if err := j.Deps.DB.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("id = ? AND team_id = ?", j.Payload.ServerID, j.Payload.TeamID).First(&server).Error; err != nil {
+	err := j.Deps.DB.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND team_id = ?", j.Payload.ServerID, j.Payload.TeamID).First(&server).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("%w: %w", errLoadCloudServer, err)
 	}
 	if server.ProvisionAttempt != j.Payload.Attempt || server.ArchivedAt != nil || server.Provider == types.ProviderCustom ||
@@ -122,6 +126,7 @@ func (j *CreateOnProviderJob) createInstance(ctx context.Context, provider provi
 	claim := j.scope(j.Deps.DB.WithContext(ctx)).Where("status = ? AND cloud_create_state = ?", j.server.Status, j.server.CloudCreateState).
 		Updates(map[string]any{
 			"status": types.ServerStatusStarting, "cloud_create_state": models.CloudCreatePending,
+			"initial_provision_pending": false,
 		})
 	if claim.Error != nil || claim.RowsAffected == 0 {
 		return claim.Error
@@ -281,7 +286,7 @@ func (j *CreateOnProviderJob) Failed(ctx context.Context, err error) {
 			friendly = "The previous server is still present at the provider. Retry after its removal is complete."
 		}
 		updated := tx.Model(current).Updates(map[string]any{
-			"status": types.ServerStatusFailed, "provision_error": friendly,
+			"status": types.ServerStatusFailed, "provision_error": friendly, "initial_provision_pending": false,
 		})
 		failed = updated.RowsAffected == 1
 		return updated.Error

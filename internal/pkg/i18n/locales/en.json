@@ -760,6 +760,7 @@
   "Log stream ended unexpectedly": "Log stream ended unexpectedly",
   "Task log file is not available on the server": "Task log file is not available on the server",
   "channel access denied": "channel access denied",
+  "Waiting for provisioning to start": "Waiting for provisioning to start",
   "Waiting for server to connect": "Waiting for server to connect",
   "Detect the operating system, version, architecture and kernel": "Detect the operating system, version, architecture and kernel",
   "Configure the firewall with the default rules (SSH, HTTP, HTTPS)": "Configure the firewall with the default rules (SSH, HTTP, HTTPS)",

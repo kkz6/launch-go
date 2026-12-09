@@ -23,6 +23,8 @@ func provisionTaskID(prefix, serverID string, attempt []int64) (string, int64) {
 	return pkgjobs.Dedup(prefix, serverID, strconv.FormatInt(attempt[0], 10)), attempt[0]
 }
 
+var errProvisionDeliveryEnded = errors.New("provisioning delivery has ended")
+
 func dispatchProvisioningTask(ctx context.Context, client *queue.Client, taskID string, build func() (*asynq.Task, error)) error {
 	if client == nil {
 		return errors.New("provisioning queue is unavailable")
@@ -41,6 +43,9 @@ func dispatchProvisioningTask(ctx context.Context, client *queue.Client, taskID 
 	}
 	if actionableProvisioningTask(info.State) {
 		return nil
+	}
+	if info.State == asynq.TaskStateArchived || info.State == asynq.TaskStateCompleted {
+		return fmt.Errorf("provisioning task %s is %s: %w", taskID, info.State, errProvisionDeliveryEnded)
 	}
 	return fmt.Errorf("provisioning task %s is %s", taskID, info.State)
 }

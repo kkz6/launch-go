@@ -760,6 +760,7 @@
   "Log stream ended unexpectedly": "ログストリームが予期せず終了しました",
   "Task log file is not available on the server": "タスクのログファイルをサーバーで利用できません",
   "channel access denied": "チャンネルへのアクセスが拒否されました",
+  "Waiting for provisioning to start": "プロビジョニングの開始を待っています",
   "Waiting for server to connect": "サーバーへの接続を待っています",
   "Detect the operating system, version, architecture and kernel": "OS、バージョン、アーキテクチャ、カーネルを検出します",
   "Configure the firewall with the default rules (SSH, HTTP, HTTPS)": "デフォルトルール（SSH、HTTP、HTTPS）でファイアウォールを設定します",

@@ -54,6 +54,24 @@ func TestWorkerKernelHandlesEveryScheduledTask(t *testing.T) {
 	}
 }
 
+func TestWorkerSchedulesInitialProvisioningRecovery(t *testing.T) {
+	_, mux, db := bootTestWorker(t)
+	require.NoError(t, db.Exec("CREATE TABLE servers (id TEXT PRIMARY KEY, initial_provision_pending BOOLEAN, archived_at TIMESTAMP, status TEXT, cloud_create_state TEXT, provider TEXT)").Error)
+	count := 0
+	for _, item := range schedule.GetScheduledTasks() {
+		if item.Name != "reconcile-initial-provisioning" {
+			continue
+		}
+		count++
+		require.Equal(t, "* * * * *", item.CronSpec)
+		require.NotNil(t, item.Task)
+		_, pattern := mux.Handler(item.Task)
+		require.Equal(t, "server:reconcile_initial_provisioning", pattern)
+		require.NoError(t, mux.ProcessTask(t.Context(), item.Task))
+	}
+	require.Equal(t, 1, count, "the worker must schedule initial provisioning recovery once per minute")
+}
+
 func TestWorkerKernelHandlesCertificateFanout(t *testing.T) {
 	_, mux, _ := bootTestWorker(t)
 	task, err := certjobs.NewFanoutCertificateTask("certificate-1", "team-1")
