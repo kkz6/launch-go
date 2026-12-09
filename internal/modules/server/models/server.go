@@ -63,6 +63,7 @@ type Server struct {
 	SSHPort                    *int                                 `gorm:"column:ssh_port;type:int" json:"ssh_port,omitempty"`
 	WorkingDirectory           *string                              `gorm:"column:working_directory;type:varchar(255)" json:"-"`
 	ProvisionAttempt           int64                                `gorm:"not null;default:0" json:"-"`
+	InitialProvisionPending    bool                                 `gorm:"not null;default:false" json:"-"`
 	CloudCreateState           string                               `gorm:"type:varchar(16);not null;default:''" json:"-"`
 	CompletedProvisionSteps    dbtype.JSONStringSlice               `gorm:"column:completed_provision_steps;type:json" json:"-"`
 	ProvisioningScripts        dbtype.JSONSlice[ProvisioningScript] `gorm:"column:provisioning_scripts;type:json" json:"-"`
