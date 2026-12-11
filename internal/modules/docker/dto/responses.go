@@ -1,6 +1,7 @@
 package dto
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -478,14 +479,15 @@ type BackupResponse struct {
 
 // BackupRunResponse is one row in the run-history table.
 type BackupRunResponse struct {
-	ID         string     `json:"id"`
-	BackupID   string     `json:"backup_id"`
-	Status     string     `json:"status"`
-	StartedAt  *time.Time `json:"started_at,omitempty"`
-	FinishedAt *time.Time `json:"finished_at,omitempty"`
-	ObjectKey  *string    `json:"object_key,omitempty"`
-	SizeBytes  *int64     `json:"size_bytes,omitempty"`
-	Error      *string    `json:"error,omitempty"`
+	ID             string     `json:"id"`
+	SourceDatabase *string    `json:"source_database,omitempty"`
+	BackupID       string     `json:"backup_id"`
+	Status         string     `json:"status"`
+	StartedAt      *time.Time `json:"started_at,omitempty"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+	ObjectKey      *string    `json:"object_key,omitempty"`
+	SizeBytes      *int64     `json:"size_bytes,omitempty"`
+	Error          *string    `json:"error,omitempty"`
 	// TaskID drives the live log console: the UI streams the run's
 	// dump/upload output via ServerLogViewer entity="task".
 	TaskID    *string    `json:"task_id,omitempty"`
@@ -514,16 +516,17 @@ func ToBackupResponse(b *models.DatabaseBackup) *BackupResponse {
 // ToBackupRunResponse renders a single backup run.
 func ToBackupRunResponse(r *models.DatabaseBackupRun) *BackupRunResponse {
 	return &BackupRunResponse{
-		ID:         r.ID,
-		BackupID:   r.BackupID,
-		Status:     r.Status,
-		StartedAt:  r.StartedAt,
-		FinishedAt: r.FinishedAt,
-		ObjectKey:  r.ObjectKey,
-		SizeBytes:  r.SizeBytes,
-		Error:      r.Error,
-		TaskID:     r.TaskID,
-		CreatedAt:  r.CreatedAt,
+		ID:             r.ID,
+		SourceDatabase: r.SourceDatabase,
+		BackupID:       r.BackupID,
+		Status:         r.Status,
+		StartedAt:      r.StartedAt,
+		FinishedAt:     r.FinishedAt,
+		ObjectKey:      r.ObjectKey,
+		SizeBytes:      r.SizeBytes,
+		Error:          r.Error,
+		TaskID:         r.TaskID,
+		CreatedAt:      r.CreatedAt,
 	}
 }
 
@@ -553,6 +556,9 @@ type DatabaseResponse struct {
 	ExternalPort  *int                 `json:"external_port,omitempty"`
 	Status        string               `json:"status"`
 	Credentials   *DatabaseCredentials `json:"credentials,omitempty"`
+	// DatabaseName is the stored logical namespace, independent of the display
+	// name. It is safe to show without revealing credentials; Redis has none.
+	DatabaseName *string `json:"database_name,omitempty"`
 	// BuildConfig surfaces the Advanced subtab's runtime knobs
 	// (restart_policy, cpu_limit, memory_limit, cpu_reservation,
 	// memory_reservation). Same shape applications use.
@@ -597,12 +603,22 @@ func databaseEngineDataPath(engine string) string {
 // default get omit the password entirely.
 func ToDatabaseResponse(d *models.Database, _ bool) *DatabaseResponse {
 	engine := string(d.Engine)
+	var databaseName *string
+	if d.Engine != dockertypes.DatabaseEngineRedis {
+		var namespace struct {
+			Database string `json:"database"`
+		}
+		if json.Unmarshal([]byte(d.Credentials), &namespace) == nil && namespace.Database != "" {
+			databaseName = &namespace.Database
+		}
+	}
 	return &DatabaseResponse{
 		ID:            d.ID,
 		TeamID:        d.TeamID,
 		ServerID:      d.ServerID,
 		ProjectID:     d.ProjectID,
 		Name:          d.Name,
+		DatabaseName:  databaseName,
 		Engine:        engine,
 		EngineVersion: d.EngineVersion,
 		ImageTag:      d.ImageTag,
