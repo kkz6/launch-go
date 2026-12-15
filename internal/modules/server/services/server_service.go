@@ -229,6 +229,7 @@ func (s *Service) buildAndDispatchServer(ctx context.Context, teamID, userID str
 func (s *Service) saveNewServer(ctx context.Context, server *models.Server, services []models.InstalledService, sshKeyIDs []string) error {
 	return s.DB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		repos := repositories.NewRegistry(tx)
+		server.SoftwareSelectionSaved = true
 		if server.ContaboInstanceKey != nil {
 			created, err := repos.Server().CreateContaboImport(ctx, server)
 			if err != nil {
