@@ -252,14 +252,8 @@ func getWorkingDir(server *models.Server) string {
 	return ".launch"
 }
 
-// getSoftwareStack returns the software stack to install based on server's services.
-// This mirrors Laravel's behavior of reading from server.services.
-// The stack is sorted by installation order to ensure dependencies are met
-// (e.g., PHP is installed before Composer).
 func getSoftwareStack(server *models.Server) []types.Software {
 	var stack []types.Software
-
-	// Read from server.Services relationship (must be preloaded)
 	for _, service := range server.Services {
 		software := types.Software(service.Software)
 		if software.IsValid() {
@@ -267,10 +261,7 @@ func getSoftwareStack(server *models.Server) []types.Software {
 		}
 	}
 
-	// If no services found (e.g., not preloaded), fall back to defaults
-	// Note: These match createPhpServerServices() - Supervisor, Caddy, PHP, Composer, MySQL
-	// Redis is NOT included by default (matches Laravel PhpServerType behavior)
-	if len(stack) == 0 {
+	if !server.SoftwareSelectionSaved && len(server.Services) == 0 {
 		stack = []types.Software{
 			types.SoftwareSupervisor,
 			types.SoftwareCaddy2,
@@ -280,7 +271,6 @@ func getSoftwareStack(server *models.Server) []types.Software {
 		}
 	}
 
-	// Sort by installation order and filter out software with unmet dependencies
 	return types.SortSoftwareStack(stack)
 }
 
