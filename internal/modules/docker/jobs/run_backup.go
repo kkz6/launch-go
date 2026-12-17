@@ -22,6 +22,17 @@ import (
 // TypeRunBackup is the task type for database backups.
 const TypeRunBackup = "docker:run_backup"
 
+// runBackupJobTimeout bounds the whole queue job. Without it asynq applies its
+// 30-minute default and cancels the job while the dump task, which is allowed
+// 60 minutes, is still running. It covers the dump (60 minutes), the retention
+// prune that follows it (10 minutes) and some slack for the SSH round-trips.
+const runBackupJobTimeout = 75 * time.Minute
+
+// failurePersistTimeout bounds the writes and the notification that report a
+// failed run. They run on a context detached from the job's, so they still go
+// through after the job's deadline has passed.
+const failurePersistTimeout = 15 * time.Second
+
 // RunBackupPayload identifies a database backup run.
 type RunBackupPayload struct {
 	BackupID   string `json:"backup_id"`
@@ -364,6 +375,11 @@ func (j *RunBackupJob) recordFailure(
 	ctx context.Context,
 	backupID, runID, msg string,
 ) (bool, error) {
+	// The job's context is already cancelled when its deadline is what failed
+	// the run. Writing with it would leave the run on "running" forever.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failurePersistTimeout)
+	defer cancel()
+
 	now := time.Now().UTC()
 	msg = truncateForRun(msg, 4000)
 	if msg == "" {
@@ -472,7 +488,7 @@ func NewRunBackupTask(
 		TeamID:     teamID,
 		RunID:      runID,
 		Source:     source,
-	}, pkgjobs.Dedup("docker-run-backup", backupID, dedupKey))
+	}, pkgjobs.Dedup("docker-run-backup", backupID, dedupKey), asynq.Timeout(runBackupJobTimeout))
 }
 
 func (j *RunBackupJob) loadProviderS3Creds(
@@ -616,6 +632,8 @@ func (j *RunBackupJob) dispatchFailureNotification(
 	if !backup.NotifyOnFailure {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failurePersistTimeout)
+	defer cancel()
 	if j.Deps.TaskRunnerDeps == nil {
 		return
 	}
