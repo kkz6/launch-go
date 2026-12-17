@@ -131,6 +131,87 @@ func TestBuildDeployScript_Git_DefaultDockerfilePath(t *testing.T) {
 	mustContain(t, s, `BUILD_TYPE="dockerfile"`)
 }
 
+// The build context defaults to the repo root, so apps created before the
+// setting existed build exactly as they did.
+func TestBuildDeployScript_Git_DefaultBuildContext(t *testing.T) {
+	s := buildDeployScript(DeployConfig{
+		DeploymentID:  "01HZ",
+		ProjectSlug:   "acme",
+		AppSlug:       "api",
+		ContainerName: "launch-acme-api",
+		SourceType:    dockertypes.SourceTypeGit,
+		GitRepo:       "https://github.com/acme/api",
+		GitBranch:     "main",
+		BuildType:     dockertypes.BuildTypeDockerfile,
+	})
+	mustContain(t, s, `BUILD_CONTEXT="."`)
+}
+
+// A monorepo app builds from its own folder while the Dockerfile path stays
+// relative to the repo root. Both builders receive the context.
+func TestBuildDeployScript_Git_CustomBuildContext(t *testing.T) {
+	s := buildDeployScript(DeployConfig{
+		DeploymentID:   "01HZ",
+		ProjectSlug:    "acme",
+		AppSlug:        "api",
+		ContainerName:  "launch-acme-api",
+		SourceType:     dockertypes.SourceTypeGit,
+		GitRepo:        "https://github.com/acme/mono",
+		GitBranch:      "main",
+		BuildType:      dockertypes.BuildTypeDockerfile,
+		DockerfilePath: "apps/api/Dockerfile",
+		BuildContext:   "apps/api",
+	})
+	mustContain(t, s, `DOCKERFILE_PATH="apps/api/Dockerfile"`)
+	mustContain(t, s, `BUILD_CONTEXT="apps/api"`)
+	mustContain(t, s, `-f "${DOCKERFILE_PATH}" "${BUILD_CONTEXT}"`)
+	mustContain(t, s, `nixpacks build "${BUILD_CONTEXT}" --name "${DOCKER_IMAGE}"`)
+}
+
+// With a build context and no Dockerfile path, the Dockerfile is the one inside
+// the context. The nixpacks-to-dockerfile switch tests the same path, so a
+// repo-root Dockerfile that belongs to another app in the monorepo is neither
+// built nor picked up by the switch.
+func TestBuildDeployScript_Git_BuildContextDefaultsDockerfilePath(t *testing.T) {
+	for _, bt := range []dockertypes.BuildType{dockertypes.BuildTypeDockerfile, dockertypes.BuildTypeNixpacks} {
+		s := buildDeployScript(DeployConfig{
+			DeploymentID:  "01HZ",
+			ProjectSlug:   "acme",
+			AppSlug:       "web",
+			ContainerName: "launch-acme-web",
+			SourceType:    dockertypes.SourceTypeGit,
+			GitRepo:       "https://github.com/acme/mono",
+			GitBranch:     "main",
+			BuildType:     bt,
+			BuildContext:  "apps/web",
+		})
+		mustContain(t, s, `DOCKERFILE_PATH="apps/web/Dockerfile"`)
+		mustContain(t, s, `BUILD_CONTEXT="apps/web"`)
+		mustNotContain(t, s, `DOCKERFILE_PATH="Dockerfile"`)
+	}
+}
+
+// A stored value that is not a plain relative path never reaches the script,
+// and the deploy stops before the clone instead of building from the repo root.
+func TestBuildDeployScript_Git_InvalidBuildContextStopsDeploy(t *testing.T) {
+	s := buildDeployScript(DeployConfig{
+		DeploymentID:  "01HZ",
+		ProjectSlug:   "acme",
+		AppSlug:       "api",
+		ContainerName: "launch-acme-api",
+		SourceType:    dockertypes.SourceTypeGit,
+		GitRepo:       "https://github.com/acme/api",
+		GitBranch:     "main",
+		BuildType:     dockertypes.BuildTypeDockerfile,
+		BuildContext:  "../../etc",
+	})
+	mustContain(t, s, "build context in this application's build settings is not valid")
+	mustNotContain(t, s, "../../etc")
+	mustNotContain(t, s, "git clone")
+	mustNotContain(t, s, "docker build")
+	mustNotContain(t, s, "BUILD_CONTEXT=")
+}
+
 func TestBuildDeployScript_Dockerfile_QuotedHeredoc(t *testing.T) {
 	contents := "FROM alpine:3.20\nENV FOO=$BAR\nCMD [\"echo\", \"hi\"]\n"
 	s := buildDeployScript(DeployConfig{
@@ -407,7 +488,7 @@ ghp_xxx`)
 
 	// docker build line includes the array expansion BEFORE -t so the
 	// flags land before image-tag and context positional args.
-	mustContain(t, s, `docker build "${BUILD_SECRET_FLAGS[@]}" -t "${DOCKER_IMAGE}" -f "${DOCKERFILE_PATH}" .`)
+	mustContain(t, s, `docker build "${BUILD_SECRET_FLAGS[@]}" -t "${DOCKER_IMAGE}" -f "${DOCKERFILE_PATH}" "${BUILD_CONTEXT}"`)
 
 	// Post-build cleanup removes BSEC_DIR explicitly (belt-and-braces;
 	// the trap would also catch a later failure).

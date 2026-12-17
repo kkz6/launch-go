@@ -240,7 +240,16 @@ func (j *GHABootstrapWorkflowJob) handleApplication(ctx context.Context) error {
 	// here, mirroring BuildType. Without this the rendered workflow always
 	// falls back to the repo-root "Dockerfile" and a custom location like
 	// "docker/Dockerfile" is silently ignored.
-	cfg.DockerfilePath = resolveAppDockerfilePath(app.BuildConfig, cfg.DockerfilePath)
+	//
+	// The build context lives in build_config too. Empty = repo root. It is
+	// resolved first because it decides the default Dockerfile location.
+	cfg.BuildContext, err = resolveAppBuildContext(app.BuildConfig)
+	if err != nil {
+		return fmt.Errorf("gha bootstrap: application %s: %w", app.ID, err)
+	}
+	cfg.DockerfilePath = resolveAppDockerfilePath(
+		app.BuildConfig, appDockerfileFallback(app.SourceConfig, cfg.BuildContext),
+	)
 
 	// Give this application its OWN GHCR package (#100), so two apps from
 	// one repo are isolated into separate packages rather than sharing the
@@ -839,8 +848,13 @@ type ghaSourceConfig struct {
 	Repo               string
 	Branch             string
 	DockerfilePath     string
-	ComposeFilePath    string
-	WorkflowPath       string
+	// BuildContext is the application's docker build context relative to
+	// the repo root ("." when unset). Set from the application row's
+	// build_config in handleApplication; irrelevant for compose, where each
+	// service declares its own context in the compose file.
+	BuildContext    string
+	ComposeFilePath string
+	WorkflowPath    string
 	// DeployTokenSecret is the GitHub repo-secret NAME that holds this
 	// workload's deploy token. Namespaced per application so multiple apps
 	// can share one repo without overwriting each other's token (empty →
@@ -911,6 +925,35 @@ func resolveAppDockerfilePath(buildConfig dbtype.JSONMap, fallback string) strin
 		}
 	}
 	return fallback
+}
+
+// appDockerfileFallback returns the Dockerfile path used when build_config
+// carries none. A path stored in source_config is kept as it is; otherwise the
+// default is the Dockerfile inside the build context, so the workflow's
+// auto-detect step and its build step look at the application's own folder
+// rather than at a repo-root Dockerfile that may belong to another app.
+func appDockerfileFallback(sourceConfig map[string]any, buildContext string) string {
+	if p := strings.TrimSpace(stringAt(sourceConfig, "dockerfile_path")); p != "" {
+		return p
+	}
+	return dockertypes.DefaultDockerfilePath(buildContext)
+}
+
+// resolveAppBuildContext returns the docker build context for an application's
+// rendered workflow, read from build_config["build_context"]. A missing or
+// empty value is the repo root. A stored value that is not a plain relative
+// path is an error, so the bootstrap fails instead of committing a workflow
+// that builds from the wrong folder.
+func resolveAppBuildContext(buildConfig dbtype.JSONMap) (string, error) {
+	raw, present := buildConfig["build_context"]
+	if !present || raw == nil {
+		return dockertypes.DefaultBuildContext, nil
+	}
+	stored, ok := raw.(string)
+	if !ok {
+		return "", dockertypes.ErrInvalidBuildContext
+	}
+	return dockertypes.ResolveBuildContext(stored)
 }
 
 // appDeployTokenSecretName returns the per-application GitHub repo-secret name
@@ -1265,6 +1308,7 @@ func (j *GHABootstrapWorkflowJob) renderWorkflow(
 		return dockertasks.RenderApplicationWorkflow(dockertasks.ApplicationWorkflowData{
 			Branch:            cfg.Branch,
 			DockerfilePath:    cfg.DockerfilePath,
+			BuildContext:      cfg.BuildContext,
 			BuildType:         cfg.BuildType,
 			LaunchBaseURL:     j.Payload.LaunchBaseURL,
 			AppID:             id,

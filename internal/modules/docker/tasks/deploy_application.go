@@ -44,6 +44,11 @@ type DeployConfig struct {
 	GitBranch      string
 	BuildType      dockertypes.BuildType
 	DockerfilePath string
+	// BuildContext is the docker build context relative to the repo root.
+	// Empty means the repo root. An explicit DockerfilePath stays
+	// repo-root-relative; an empty one defaults to the Dockerfile inside
+	// this context.
+	BuildContext string
 	// Dockerfile source (raw paste).
 	DockerfileContents string
 
@@ -453,9 +458,24 @@ func validBuildSecretFileName(name string) bool {
 // BuildType determines the actual build command. Nixpacks is the default
 // when no Dockerfile is present at the repo root; the script auto-detects.
 func buildGitStanza(cfg DeployConfig) string {
+	// Without an explicit path the Dockerfile is the one inside the build
+	// context, so a monorepo app is never built from (or switched to) another
+	// app's repo-root Dockerfile.
+	//
+	// A stored context that is not a plain relative path stops the deploy
+	// before the clone. It is never written into the script, and it is not
+	// replaced by the repo root, which could build the wrong contents.
+	buildContext, err := dockertypes.ResolveBuildContext(cfg.BuildContext)
+	if err != nil {
+		return `
+echo "::LAUNCH::deploy_step::building_image"
+echo "The build context in this application's build settings is not valid. Save a valid build context and redeploy." >&2
+exit 1
+`
+	}
 	dockerfilePath := cfg.DockerfilePath
 	if dockerfilePath == "" {
-		dockerfilePath = "Dockerfile"
+		dockerfilePath = dockertypes.DefaultDockerfilePath(buildContext)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, `
@@ -471,6 +491,7 @@ echo '** Build image **'
 DOCKER_IMAGE="launch/${PROJECT_SLUG}-${APP_SLUG}:${DEPLOY_ID}"
 BUILD_TYPE=%q
 DOCKERFILE_PATH=%q
+BUILD_CONTEXT=%q
 
 # Auto-detect: if the user picked nixpacks but a Dockerfile sits at the
 # given path, prefer it. Saves a footgun for repos that have a Dockerfile
@@ -478,7 +499,7 @@ DOCKERFILE_PATH=%q
 if [ "${BUILD_TYPE}" = "nixpacks" ] && [ -f "${DOCKERFILE_PATH}" ]; then
   BUILD_TYPE="dockerfile"
 fi
-`, cfg.GitBranch, cfg.GitRepo, cfg.BuildType, dockerfilePath)
+`, cfg.GitBranch, cfg.GitRepo, cfg.BuildType, dockerfilePath, buildContext)
 
 	// Build secrets prelude must come BEFORE the build invocation so
 	// BUILD_SECRET_FLAGS is in scope when docker build runs.
@@ -490,7 +511,7 @@ fi
 	b.WriteString(`
 case "${BUILD_TYPE}" in
   dockerfile)
-    docker build "${BUILD_SECRET_FLAGS[@]}" -t "${DOCKER_IMAGE}" -f "${DOCKERFILE_PATH}" .
+    docker build "${BUILD_SECRET_FLAGS[@]}" -t "${DOCKER_IMAGE}" -f "${DOCKERFILE_PATH}" "${BUILD_CONTEXT}"
     ;;
   nixpacks)
     if [ "${#BUILD_SECRET_FLAGS[@]}" -gt 0 ]; then
@@ -500,7 +521,7 @@ case "${BUILD_TYPE}" in
       echo "nixpacks not installed on this server" >&2
       exit 1
     fi
-    nixpacks build . --name "${DOCKER_IMAGE}"
+    nixpacks build "${BUILD_CONTEXT}" --name "${DOCKER_IMAGE}"
     ;;
   *)
     echo "unsupported build type: ${BUILD_TYPE}" >&2
