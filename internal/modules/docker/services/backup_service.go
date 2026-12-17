@@ -266,6 +266,9 @@ func (s *BackupService) Restore(
 	if err != nil {
 		return err
 	}
+	if err := redisRestoreBlockedByAOF(targetDB); err != nil {
+		return err
+	}
 
 	dbCreds, err := loadDBCredentials(targetDB)
 	if err != nil {
@@ -318,6 +321,21 @@ func (s *BackupService) Restore(
 		"target_database_id": targetDB.ID,
 	})
 	return nil
+}
+
+// redisRestoreBlockedByAOF refuses a restore into a Redis that runs with
+// AOF on. The Redis restore places dump.rdb and restarts the container;
+// with AOF on, Redis loads the AOF and ignores the file that was just
+// placed, so the restore would report success and change nothing.
+func redisRestoreBlockedByAOF(target *models.Database) error {
+	if target.Engine != dockertypes.DatabaseEngineRedis ||
+		!dockertypes.RedisAppendOnlyEnabled(target.BuildConfig) {
+		return nil
+	}
+	return fiberutil.BadRequest(
+		"The target Redis has AOF persistence on, so it would ignore the restored snapshot. " +
+			"Turn AOF off in Advanced, restore, then turn AOF on again",
+	)
 }
 
 func (s *BackupService) resolveRestoreTarget(
