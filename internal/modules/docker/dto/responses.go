@@ -465,15 +465,18 @@ type BackupResponse struct {
 	// targets. nil/empty means "the database provisioned with the row";
 	// the UI renders that as a placeholder so the user can see the
 	// effective target without revealing credentials.
-	DatabaseName    *string    `json:"database_name,omitempty"`
-	Path            *string    `json:"path,omitempty"`
-	Retention       int        `json:"retention"`
-	NotifyOnSuccess bool       `json:"notify_on_success"`
-	NotifyOnFailure bool       `json:"notify_on_failure"`
-	CronSchedule    *string    `json:"cron_schedule,omitempty"`
-	Enabled         bool       `json:"enabled"`
-	CreatedAt       *time.Time `json:"created_at,omitempty"`
-	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
+	DatabaseName    *string `json:"database_name,omitempty"`
+	Path            *string `json:"path,omitempty"`
+	Retention       int     `json:"retention"`
+	NotifyOnSuccess bool    `json:"notify_on_success"`
+	NotifyOnFailure bool    `json:"notify_on_failure"`
+	CronSchedule    *string `json:"cron_schedule,omitempty"`
+	Enabled         bool    `json:"enabled"`
+	// EncryptionPublicKey is the age recipient dumps are encrypted to, when
+	// one is configured. It is a public key, so it is safe to return.
+	EncryptionPublicKey *string    `json:"encryption_public_key,omitempty"`
+	CreatedAt           *time.Time `json:"created_at,omitempty"`
+	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
 }
 
 // BackupRunResponse is one row in the run-history table.
@@ -488,42 +491,54 @@ type BackupRunResponse struct {
 	Error      *string    `json:"error,omitempty"`
 	// TaskID drives the live log console: the UI streams the run's
 	// dump/upload output via ServerLogViewer entity="task".
-	TaskID    *string    `json:"task_id,omitempty"`
-	CreatedAt *time.Time `json:"created_at,omitempty"`
+	TaskID *string `json:"task_id,omitempty"`
+	// Encrypted is true when the uploaded object was encrypted with the
+	// backup's age key. Such a run cannot be restored from the UI.
+	Encrypted bool `json:"encrypted"`
+	// EncryptionPublicKey is the age recipient this run was encrypted to,
+	// which may no longer be the backup's current key. Absent for an
+	// unencrypted run, and for encrypted runs recorded before the key was
+	// stored per run: Encrypted, not this field, says whether a run is
+	// encrypted.
+	EncryptionPublicKey *string    `json:"encryption_public_key,omitempty"`
+	CreatedAt           *time.Time `json:"created_at,omitempty"`
 }
 
 // ToBackupResponse renders a backup config. Credentials live on the
 // linked storage_providers row — never on this response.
 func ToBackupResponse(b *models.DatabaseBackup) *BackupResponse {
 	return &BackupResponse{
-		ID:                b.ID,
-		DatabaseID:        b.DatabaseID,
-		StorageProviderID: b.StorageProviderID,
-		DatabaseName:      b.DatabaseName,
-		Path:              b.Path,
-		Retention:         b.Retention,
-		NotifyOnSuccess:   b.NotifyOnSuccess,
-		NotifyOnFailure:   b.NotifyOnFailure,
-		CronSchedule:      b.CronSchedule,
-		Enabled:           b.Enabled,
-		CreatedAt:         b.CreatedAt,
-		UpdatedAt:         b.UpdatedAt,
+		ID:                  b.ID,
+		DatabaseID:          b.DatabaseID,
+		StorageProviderID:   b.StorageProviderID,
+		DatabaseName:        b.DatabaseName,
+		Path:                b.Path,
+		Retention:           b.Retention,
+		NotifyOnSuccess:     b.NotifyOnSuccess,
+		NotifyOnFailure:     b.NotifyOnFailure,
+		CronSchedule:        b.CronSchedule,
+		Enabled:             b.Enabled,
+		EncryptionPublicKey: b.EncryptionPublicKey,
+		CreatedAt:           b.CreatedAt,
+		UpdatedAt:           b.UpdatedAt,
 	}
 }
 
 // ToBackupRunResponse renders a single backup run.
 func ToBackupRunResponse(r *models.DatabaseBackupRun) *BackupRunResponse {
 	return &BackupRunResponse{
-		ID:         r.ID,
-		BackupID:   r.BackupID,
-		Status:     r.Status,
-		StartedAt:  r.StartedAt,
-		FinishedAt: r.FinishedAt,
-		ObjectKey:  r.ObjectKey,
-		SizeBytes:  r.SizeBytes,
-		Error:      r.Error,
-		TaskID:     r.TaskID,
-		CreatedAt:  r.CreatedAt,
+		ID:                  r.ID,
+		BackupID:            r.BackupID,
+		Status:              r.Status,
+		StartedAt:           r.StartedAt,
+		FinishedAt:          r.FinishedAt,
+		ObjectKey:           r.ObjectKey,
+		SizeBytes:           r.SizeBytes,
+		Error:               r.Error,
+		TaskID:              r.TaskID,
+		Encrypted:           r.ObjectKey != nil && dockertypes.IsEncryptedBackupObject(*r.ObjectKey),
+		EncryptionPublicKey: r.EncryptionPublicKey,
+		CreatedAt:           r.CreatedAt,
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"github.com/kkz6/launch-go/internal/modules/docker/models"
 	dockernotifications "github.com/kkz6/launch-go/internal/modules/docker/notifications"
 	"github.com/kkz6/launch-go/internal/modules/docker/tasks"
+	dockertypes "github.com/kkz6/launch-go/internal/modules/docker/types"
 	servermodels "github.com/kkz6/launch-go/internal/modules/server/models"
 	pkgjobs "github.com/kkz6/launch-go/internal/pkg/jobs"
 	"github.com/kkz6/launch-go/internal/pkg/taskrunner"
@@ -187,6 +188,9 @@ func (j *RunBackupJob) Handle(ctx context.Context) error {
 		SecretKey:      s3Creds.Secret,
 		ForcePathStyle: s3Creds.ForcePathStyle,
 	}
+	if backup.EncryptionPublicKey != nil {
+		cfg.EncryptionPublicKey = *backup.EncryptionPublicKey
+	}
 
 	runID := run.ID
 	markerHandler := j.progressMarkerHandler(db.ID, backup.ID, runID, server.ID)
@@ -268,6 +272,18 @@ func (j *RunBackupJob) Handle(ctx context.Context) error {
 	if sizeBytes > 0 {
 		updates["size_bytes"] = sizeBytes
 	}
+	// Record the key the script was given, not the one on the backup row
+	// now: the configuration can change while the run is in flight, and
+	// the run must name the key that actually encrypted its object. Only
+	// an object the script reported as encrypted gets one, so a run never
+	// names a key for an object it cannot show to be encrypted.
+	usedKey := ""
+	if dockertypes.IsEncryptedBackupObject(objectKey) {
+		usedKey = cfg.EncryptionPublicKey
+	}
+	if usedKey != "" {
+		updates["encryption_public_key"] = usedKey
+	}
 	if j.taskID != "" {
 		updates["task_id"] = j.taskID
 	}
@@ -294,6 +310,9 @@ func (j *RunBackupJob) Handle(ctx context.Context) error {
 	}
 	if sizeBytes > 0 {
 		run.SizeBytes = &sizeBytes
+	}
+	if usedKey != "" {
+		run.EncryptionPublicKey = &usedKey
 	}
 	if j.taskID != "" {
 		run.TaskID = &j.taskID

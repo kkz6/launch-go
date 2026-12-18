@@ -44,6 +44,11 @@ type DatabaseBackup struct {
 	NotifyOnFailure bool    `gorm:"column:notify_on_failure;not null;default:true" json:"notify_on_failure"`
 	CronSchedule    *string `gorm:"column:cron_schedule;type:varchar(64)" json:"cron_schedule,omitempty"`
 	Enabled         bool    `gorm:"not null;default:true" json:"enabled"`
+	// EncryptionPublicKey is an optional age X25519 recipient. When set,
+	// each dump is encrypted on the server before upload. Only the public
+	// key is stored: the private key never reaches the platform, so an
+	// encrypted backup cannot be restored from the UI.
+	EncryptionPublicKey *string `gorm:"column:encryption_public_key;type:varchar(128)" json:"encryption_public_key,omitempty"`
 }
 
 func (DatabaseBackup) TableName() string { return "docker_database_backups" }
@@ -81,6 +86,13 @@ type DatabaseBackupRun struct {
 	// run; the UI uses it to stream the live dump/upload output
 	// (ServerLogViewer entity="task"). NULL for pre-task-tracking runs.
 	TaskID *string `gorm:"column:task_id;type:char(26);index" json:"task_id,omitempty"`
+	// EncryptionPublicKey is the age recipient this run's object was
+	// encrypted to, copied from the backup configuration when the run
+	// succeeded. It stays as it was when the configured key is later
+	// replaced or removed, so the history can say which private key opens
+	// each object. NULL for an unencrypted run, and for encrypted runs
+	// from before the column existed.
+	EncryptionPublicKey *string `gorm:"column:encryption_public_key;type:varchar(128)" json:"encryption_public_key,omitempty"`
 }
 
 func (DatabaseBackupRun) TableName() string { return "docker_database_backup_runs" }
