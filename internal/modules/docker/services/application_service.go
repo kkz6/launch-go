@@ -544,6 +544,13 @@ func (s *ApplicationService) Lifecycle(
 		// deployment history row and no build logs (the deploy job runs
 		// in recreate mode with an empty deployment ID). See
 		// recreateApplication.
+		//
+		// Refused while a deploy job can still be running: both replace
+		// the same container, so a restart in the middle of a deploy
+		// races it. Compose Reload has the same guard.
+		if jobs.DeployInFlight(app.Status, app.UpdatedAt, time.Now().UTC()) {
+			return fiberutil.Conflict("A deployment is already in progress for this application")
+		}
 		return s.recreateApplication(app)
 	case "stop", "start":
 		// ok — quick docker stop/start below.
@@ -740,7 +747,7 @@ func (s *ApplicationService) Deploy(
 	// flight. The deduplication key on the asynq task is the deployment
 	// ID, but the user-facing 409 here gives a clearer error than asynq's
 	// silent dedupe would.
-	if app.Status == dockertypes.ApplicationStatusBuilding {
+	if jobs.DeployInFlight(app.Status, app.UpdatedAt, time.Now().UTC()) {
 		return nil, fiberutil.Conflict("A deployment is already in progress for this application")
 	}
 

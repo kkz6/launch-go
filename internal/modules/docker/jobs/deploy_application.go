@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/kkz6/launch-go/internal/modules/docker/gitaccess"
 	"github.com/kkz6/launch-go/internal/modules/docker/registryaccess"
@@ -24,6 +25,81 @@ import (
 // TypeDeployApplication is the asynq task type for deploying a docker
 // application.
 const TypeDeployApplication = "docker:deploy_application"
+
+// deployJobTimeout bounds the whole queue job for an application or compose
+// deploy. Without it asynq applies its 30-minute default, which is also the
+// deploy task's own limit. The job starts its clock before the task does, so
+// the job deadline fired first and cancelled a build the task still allowed.
+// The extra five minutes cover the lookups and SSH round-trips around the task.
+const deployJobTimeout = 35 * time.Minute
+
+// deployFailurePersistTimeout bounds the writes that record a failed deploy.
+// They run on a context detached from the job's, so they still go through
+// after the job's deadline has passed.
+const deployFailurePersistTimeout = 15 * time.Second
+
+// deployStaleAfter is how long a workload's "building" status is trusted. The
+// job sets "building" when it starts and cannot run longer than
+// deployJobTimeout, so past that plus a margin no job is behind the status any
+// more: the worker was killed mid-deploy, or the row predates failures being
+// recorded after the deadline.
+const deployStaleAfter = deployJobTimeout + 5*time.Minute
+
+// DeployInFlight reports whether a deploy job can still be running for a
+// workload with this status. The Deploy and Reload endpoints refuse a second
+// run only while it holds, so a workload stranded on "building" frees itself
+// instead of refusing every deploy from then on. updatedAt is the workload
+// row's, which the job touches when it sets "building".
+func DeployInFlight(status dockertypes.ApplicationStatus, updatedAt *time.Time, now time.Time) bool {
+	if status != dockertypes.ApplicationStatusBuilding {
+		return false
+	}
+	if updatedAt == nil {
+		return true
+	}
+	return now.Sub(*updatedAt) < deployStaleAfter
+}
+
+// buildingFields is what a deploy job writes when it starts work on a workload.
+// updated_at is set explicitly, in UTC, because DeployInFlight and the stranded
+// deploy reaper measure from it: the column has no time zone, so a value
+// stamped in the worker's local zone would read back shifted by its offset.
+func buildingFields(now time.Time) map[string]any {
+	return map[string]any{
+		"status":     dockertypes.ApplicationStatusBuilding,
+		"updated_at": now.UTC(),
+	}
+}
+
+// deployDeadlineMessage is what the deployment row shows when the queue job's
+// own deadline stopped the deploy, in place of "context deadline exceeded".
+const deployDeadlineMessage = "Deploy stopped: it was still running when the time limit for a deploy job was reached."
+
+// deployFailureCause returns the lead line for a failed deploy's error text and
+// the task output to append after it. ctx is the job's own context: when its
+// deadline is what stopped the deploy, the task runner reports only the bare
+// context error — as the returned error or as the task's whole output — so
+// that is replaced with a sentence a customer can act on.
+func deployFailureCause(ctx context.Context, output string, runErr error) (string, string) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if strings.TrimSpace(output) == context.DeadlineExceeded.Error() {
+			output = ""
+		}
+		return deployDeadlineMessage, output
+	}
+	if runErr == nil {
+		return "", output
+	}
+	return runErr.Error(), output
+}
+
+// failurePersistContext returns a context for recording a failed deploy. When
+// the job's deadline is what failed the deploy, the job's own context is
+// already cancelled; writing with it would leave the workload on "building",
+// and a workload on "building" refuses every further deploy.
+func failurePersistContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), deployFailurePersistTimeout)
+}
 
 // DeployApplicationPayload travels through asynq — IDs only, never model
 // pointers (per CLAUDE.md "Callback data must only contain IDs").
@@ -189,9 +265,7 @@ func (j *DeployApplicationJob) Handle(ctx context.Context) error {
 
 	// Flip application status to "building" so the UI shows a spinner
 	// while the SSH task runs. The terminal status is set below.
-	if err := j.Deps.Repos.Application().UpdateFields(ctx, j.app.ID, map[string]any{
-		"status": dockertypes.ApplicationStatusBuilding,
-	}); err != nil {
+	if err := j.Deps.Repos.Application().UpdateFields(ctx, j.app.ID, buildingFields(now)); err != nil {
 		j.Deps.Logger.Error().Err(err).Msg("failed to mark application as building")
 	}
 	deployingPayload := map[string]any{
@@ -470,6 +544,8 @@ func (j *DeployApplicationJob) Failed(ctx context.Context, err error) {
 	if j.Payload.DeploymentID == "" {
 		return
 	}
+	ctx, cancel := failurePersistContext(ctx)
+	defer cancel()
 	finishedAt := time.Now().UTC()
 	errMsg := err.Error()
 	if updateErr := j.Deps.DB.WithContext(ctx).Model(&models.Deployment{}).Where("id = ? AND team_id = ? AND server_id = ? AND target_type = ? AND target_id = ?", j.Payload.DeploymentID, j.Payload.TeamID, j.Payload.ServerID, "application", j.Payload.ApplicationID).Updates(map[string]any{
@@ -573,12 +649,11 @@ func (j *DeployApplicationJob) handleSuccess(ctx context.Context, containerID, i
 }
 
 func (j *DeployApplicationJob) handleFailure(ctx context.Context, output string, runErr error, exitCode int) {
+	errMsg, output := deployFailureCause(ctx, output, runErr)
+	ctx, cancel := failurePersistContext(ctx)
+	defer cancel()
 	finishedAt := time.Now().UTC()
 
-	errMsg := ""
-	if runErr != nil {
-		errMsg = runErr.Error()
-	}
 	// Append the tail of the script output. Cap the length so a runaway
 	// build log doesn't blow up the deployments row.
 	if output != "" {
@@ -763,6 +838,8 @@ func ghcrBearerExpiredSoon(mintedAtUnix string, now time.Time) (string, bool) {
 // clean, non-retriable failure to the UI rather than letting docker
 // pull eventually error with an opaque 401.
 func (j *DeployApplicationJob) markDeploymentFailed(ctx context.Context, errMsg string) {
+	ctx, cancel := failurePersistContext(ctx)
+	defer cancel()
 	finishedAt := time.Now().UTC()
 	if j.deployment != nil {
 		if err := j.Deps.Repos.Deployment().UpdateFields(ctx, j.deployment.ID, map[string]any{
@@ -833,7 +910,7 @@ func NewDeployApplicationTask(
 		DeploymentID:  deploymentID,
 		ServerID:      serverID,
 		TeamID:        teamID,
-	}, pkgjobs.Dedup("docker-deploy-app", deploymentID))
+	}, pkgjobs.Dedup("docker-deploy-app", deploymentID), asynq.Timeout(deployJobTimeout))
 }
 
 // NewRecreateApplicationTask enqueues a "reload": recreate the
@@ -853,7 +930,7 @@ func NewRecreateApplicationTask(
 		ServerID:      serverID,
 		TeamID:        teamID,
 		Recreate:      true,
-	}, pkgjobs.Dedup("docker-recreate-app", applicationID))
+	}, pkgjobs.Dedup("docker-recreate-app", applicationID), asynq.Timeout(deployJobTimeout))
 }
 
 // NewDeployApplicationTaskFromGHA mirrors NewDeployApplicationTask but
@@ -876,7 +953,7 @@ func NewProtectedApplicationDeployTask(payload DeployApplicationPayload) (*asynq
 	if payload.RegistryCredentialReference == "" || payload.GitAccess == nil || payload.OverrideRegistryPassword != "" {
 		return nil, fmt.Errorf("protected registry reference and repository authorization required")
 	}
-	return pkgjobs.TaskWithID(TypeDeployApplication, payload, pkgjobs.Dedup("docker-deploy-app", payload.DeploymentID))
+	return pkgjobs.TaskWithID(TypeDeployApplication, payload, pkgjobs.Dedup("docker-deploy-app", payload.DeploymentID), asynq.Timeout(deployJobTimeout))
 }
 
 // MarshalJSON prevents callers from accidentally putting a raw registry token

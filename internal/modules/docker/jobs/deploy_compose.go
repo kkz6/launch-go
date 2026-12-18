@@ -167,9 +167,7 @@ func (j *DeployComposeJob) Handle(ctx context.Context) error {
 			j.Deps.Logger.Error().Err(err).Str("deployment_id", j.deployment.ID).Msg("failed to persist compose deployment start")
 		}
 	}
-	if err := j.Deps.Repos.Compose().UpdateFields(ctx, j.compose.ID, map[string]any{
-		"status": dockertypes.ApplicationStatusBuilding,
-	}); err != nil {
+	if err := j.Deps.Repos.Compose().UpdateFields(ctx, j.compose.ID, buildingFields(now)); err != nil {
 		j.Deps.Logger.Error().Err(err).Str("compose_id", j.compose.ID).Msg("failed to persist compose build state")
 	}
 	inflightStatus := "building"
@@ -370,6 +368,8 @@ func (j *DeployComposeJob) Failed(ctx context.Context, err error) {
 	if j.Payload.DeploymentID == "" {
 		return
 	}
+	ctx, cancel := failurePersistContext(ctx)
+	defer cancel()
 	finishedAt := time.Now().UTC()
 	errMsg := err.Error()
 	if updateErr := j.Deps.DB.WithContext(ctx).Model(&models.Deployment{}).Where("id = ? AND team_id = ? AND server_id = ? AND target_type = ? AND target_id = ?", j.Payload.DeploymentID, j.Payload.TeamID, j.Payload.ServerID, "compose", j.Payload.ComposeID).Updates(map[string]any{
@@ -466,11 +466,10 @@ func (j *DeployComposeJob) handleSuccess(ctx context.Context) {
 }
 
 func (j *DeployComposeJob) handleFailure(ctx context.Context, output string, runErr error, exitCode int) {
+	errMsg, output := deployFailureCause(ctx, output, runErr)
+	ctx, cancel := failurePersistContext(ctx)
+	defer cancel()
 	finishedAt := time.Now().UTC()
-	errMsg := ""
-	if runErr != nil {
-		errMsg = runErr.Error()
-	}
 	if output != "" {
 		tail := output
 		if len(tail) > 4000 {
@@ -514,6 +513,8 @@ func (j *DeployComposeJob) handleFailure(ctx context.Context, output string, run
 // so we surface a clean, non-retriable failure instead of letting
 // docker pull eventually error with an opaque 401.
 func (j *DeployComposeJob) markComposeDeploymentFailed(ctx context.Context, errMsg string) {
+	ctx, cancel := failurePersistContext(ctx)
+	defer cancel()
 	finishedAt := time.Now().UTC()
 	if j.deployment != nil {
 		if err := j.Deps.Repos.Deployment().UpdateFields(ctx, j.deployment.ID, map[string]any{
@@ -594,7 +595,7 @@ func NewDeployComposeTask(composeID, deploymentID, serverID, teamID string, snap
 		DeploymentID: deploymentID,
 		ServerID:     serverID,
 		TeamID:       teamID,
-	}, pkgjobs.Dedup("docker-deploy-compose", deploymentID))
+	}, pkgjobs.Dedup("docker-deploy-compose", deploymentID), asynq.Timeout(deployJobTimeout))
 }
 
 // NewRecreateComposeTask enqueues a compose "reload": re-up the stack
@@ -611,7 +612,7 @@ func NewRecreateComposeTask(composeID, serverID, teamID string) (*asynq.Task, er
 		ServerID:  serverID,
 		TeamID:    teamID,
 		Recreate:  true,
-	}, pkgjobs.Dedup("docker-recreate-compose", composeID))
+	}, pkgjobs.Dedup("docker-recreate-compose", composeID), asynq.Timeout(deployJobTimeout))
 }
 
 // NewDeployComposeTaskFromGHA wraps NewDeployComposeTask with the
@@ -631,7 +632,7 @@ func NewProtectedComposeDeployTask(payload DeployComposePayload) (*asynq.Task, e
 	if payload.RegistryCredentialReference == "" || payload.GitAccess == nil || payload.OverrideRegistryPassword != "" {
 		return nil, fmt.Errorf("protected registry reference and repository authorization required")
 	}
-	return pkgjobs.TaskWithID(TypeDeployCompose, payload, pkgjobs.Dedup("docker-deploy-compose", payload.DeploymentID))
+	return pkgjobs.TaskWithID(TypeDeployCompose, payload, pkgjobs.Dedup("docker-deploy-compose", payload.DeploymentID), asynq.Timeout(deployJobTimeout))
 }
 
 // MarshalJSON prevents callers from accidentally putting a raw registry token
